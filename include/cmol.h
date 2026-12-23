@@ -139,7 +139,8 @@ typedef struct cmol_session cmol_session_t;
  *
  *   piece    — NOT null-terminated; valid for exactly `len` bytes.
  *   len      — byte length of this piece (may be 0 for control tokens).
- *   is_eos   — non-zero when this is the end-of-sequence token.
+ *   is_eos   — non-zero when this token ends the reply: the model's EOS or
+ *              another end-of-turn token, such as Llama 3's <|eom_id|>.
  *
  * Return 0 to continue generation.
  * Return non-zero to abort early (cmol_generate still returns CMOL_OK).
@@ -256,7 +257,7 @@ cmol_err_t cmol_generate(cmol_session_t          *s,
  *
  *   CMOL_STEP_PROMPT — read one prompt token; nothing generated yet
  *   CMOL_STEP_TOKEN  — *token is the next token of the reply
- *   CMOL_STEP_DONE   — finished.  *token is the end-of-sequence token, or -1
+ *   CMOL_STEP_DONE   — finished.  *token is the token that ended the reply, or -1
  *                      if max_new_tokens or the context limit was reached
  *   negative         — a cmol_err_t
  *

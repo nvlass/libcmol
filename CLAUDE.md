@@ -122,6 +122,9 @@ Each kernel uses `__attribute__((target(...)))` — no global `-march` required 
 against llama.cpp's `/tokenize`. Unknown values fall back to the llama3 rule. ASCII is exact;
 non-ASCII character classes are approximate.
 
+Stop tokens (`tok->stop_ids`): `eos_token_id`, `eot_token_id`, `eom_token_id` plus known names
+among special tokens (`find_stop_tokens()`). Add a new family's end-of-turn token there.
+
 ### Quantised Block Sizes
 
 | Type  | Bytes/block | Values/block | Layout |
@@ -157,8 +160,8 @@ Q6\_K value reconstruction: `lo | (hi << 4) - 32`, range `[-32, 31]`.
 Generation: `cmol_generate()` is a loop over `cmol_begin()` + `cmol_step()`; state is in `session->gen`.
 1. `cmol_begin()`: encode the prompt → `session->token_buf`, copy params, seed RNG and repeat window. No inference. Prompt too long → `CMOL_ERR_CTX_FULL`
 2. `cmol_step()`: at most one forward pass. Prompt tokens use `cmol_model_prefill()` (no logits) except the last; then forward the pending token and sample the next
-3. Done on EOS, `max_new_tokens` (0 = read the prompt only) or full context
-- `gen.pending`: sampled and returned, but not in the KV cache yet. After a cut-short reply the next `cmol_begin()` puts it in front of the prompt. EOS never becomes pending; `cmol_format_chatml_turn()` writes `<|im_end|>`
+3. Done on a stop token, `max_new_tokens` (0 = read the prompt only) or full context
+- `gen.pending`: sampled and returned, but not in the KV cache yet. After a cut-short reply the next `cmol_begin()` puts it in front of the prompt. Stop tokens never become pending; `cmol_format_chatml_turn()` writes `<|im_end|>`
 - `cmol_session_rewind()` lowers `kvcache.n_tokens`, ends the run and drops `pending`
 
 Arena size per session:

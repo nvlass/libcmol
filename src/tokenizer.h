@@ -43,6 +43,9 @@
  * ====================================================================== */
 cmol_err_t cmol_tokenizer_build(cmol_tokenizer_t *tok, cmol_arena_t *arena);
 
+/* 1 if `id` ends a reply: EOS, or another end-of-turn / end-of-text token. */
+int cmol_tokenizer_is_stop(const cmol_tokenizer_t *tok, int32_t id);
+
 /* =========================================================================
  * cmol_tokenizer_encode
  *
