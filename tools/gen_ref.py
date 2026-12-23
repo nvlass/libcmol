@@ -166,7 +166,8 @@ class RefModel:
                     ss = float(np.mean(kh * kh)) + hp["eps"]
                     k[s:s+dh] = w * (kh / np.sqrt(ss))
 
-            # RoPE (skip for NoPE layers in SmolLM3)
+            # RoPE, NORM style: rotates adjacent pairs (2i, 2i+1), as llama.cpp
+            # does for LLaMA-arch GGUFs. Skipped for NoPE layers in SmolLM3.
             nrope_skip = (hp["nrope_interval"] > 0 and
                           (layer + 1) % hp["nrope_interval"] == 0)
             if not nrope_skip:
@@ -175,17 +176,17 @@ class RefModel:
                     for i in range(half):
                         theta = pos / (freq ** (2.0 * i / dh))
                         cs, sn = np.cos(theta), np.sin(theta)
-                        q0, q1 = float(qh[i]), float(qh[i+half])
-                        qh[i]       = q0*cs - q1*sn
-                        qh[i+half]  = q0*sn + q1*cs
+                        q0, q1 = float(qh[2*i]), float(qh[2*i+1])
+                        qh[2*i]     = q0*cs - q1*sn
+                        qh[2*i+1]   = q0*sn + q1*cs
                 for h in range(n_kv):
                     kh = k[h*dh:(h+1)*dh]
                     for i in range(half):
                         theta = pos / (freq ** (2.0 * i / dh))
                         cs, sn = np.cos(theta), np.sin(theta)
-                        k0, k1 = float(kh[i]), float(kh[i+half])
-                        kh[i]       = k0*cs - k1*sn
-                        kh[i+half]  = k0*sn + k1*cs
+                        k0, k1 = float(kh[2*i]), float(kh[2*i+1])
+                        kh[2*i]     = k0*cs - k1*sn
+                        kh[2*i+1]   = k0*sn + k1*cs
 
             # Write KV cache
             self.kv_k[layer][pos] = k

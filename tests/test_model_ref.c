@@ -29,6 +29,7 @@
 #include <stdint.h>
 
 #include "model.h"   /* pulls in cmol_internal.h, cmol.h */
+#include "quant.h"   /* cmol_matmul_scalar */
 
 #define REF_MAGIC   0x4D4F4C52u
 #define REF_VERSION 1u
@@ -144,6 +145,11 @@ int main(void) {
         fprintf(stderr, "cmol_load: %s\n", cmol_strerror(err));
         free(tokens); free(ref_best); free(ref_lgs); return 1;
     }
+    /* The reference is pure float; integer kernels round activations to int8
+     * and cannot meet PASS_THRESH.  test_quant covers those kernels. */
+    m->kernels.matmul = cmol_matmul_scalar;
+    m->kernels.name   = "scalar";
+
     printf("model: kernel=%s  vocab=%d  d=%d  layers=%d\n",
            m->kernels.name, m->hparams.vocab_size,
            m->hparams.d_model, m->hparams.n_layers);
