@@ -2,6 +2,8 @@ CC      = cc
 AR      = ar
 CFLAGS  = -std=c99 -Wall -Wextra -Wpedantic -I include -I src
 DFLAGS  = -g -O0 -DCMOL_DEBUG -fsanitize=address,undefined
+# Tests keep the sanitizers but need -O2: live generation takes >10 min at -O0.
+TFLAGS  = -g -O2 -DCMOL_DEBUG -fsanitize=address,undefined
 RFLAGS  = -O3 -DNDEBUG
 
 # Runtime SIMD dispatch: compile release with native CPU features enabled.
@@ -38,6 +40,9 @@ UNITY_DEPS = $(wildcard src/*.c src/*.h include/*.h)
 $(BUILD)/cmol_d.o: $(LIB_SRC) $(UNITY_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) $(DFLAGS) -c $< -o $@
 
+$(BUILD)/cmol_t.o: $(LIB_SRC) $(UNITY_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) $(TFLAGS) -c $< -o $@
+
 # ── release (optimised static library) ───────────────────────────────────
 release: $(BUILD)/libcmol.a
 
@@ -49,19 +54,20 @@ $(BUILD)/libcmol.a: $(BUILD)/cmol.o
 	@echo "  AR  $@"
 
 # ── tests ─────────────────────────────────────────────────────────────────
-test: $(BUILD)/cmol_d.o | $(BUILD_TESTS)
+test: $(BUILD)/cmol_t.o | $(BUILD_TESTS)
 	@passed=0; failed=0; \
 	for src in $(TEST_SRCS); do \
 		name=$$(basename $$src .c); \
 		bin=$(BUILD_TESTS)/$$name; \
-		$(CC) $(CFLAGS) $(DFLAGS) $$src $(BUILD)/cmol_d.o \
+		$(CC) $(CFLAGS) $(TFLAGS) $$src $(BUILD)/cmol_t.o \
 		      -o $$bin $(LDFLAGS) 2>&1 \
 		  && $$bin \
 		  && { echo "  PASS  $$name"; passed=$$((passed+1)); } \
 		  || { echo "  FAIL  $$name"; failed=$$((failed+1)); }; \
 	done; \
 	echo ""; \
-	echo "  Results: $$passed passed, $$failed failed."
+	echo "  Results: $$passed passed, $$failed failed."; \
+	[ $$failed -eq 0 ]
 
 # ── model-tests (reference logit comparison, requires CMOL_TEST_GGUF) ────
 # Usage:
@@ -195,7 +201,7 @@ $(BUILD) $(BUILD_TESTS) $(BUILD_EX):
 
 # ── clean ─────────────────────────────────────────────────────────────────
 clean:
-	rm -rf $(BUILD) cmol_amalgam.h
+	rm -rf $(BUILD)
 
 # models/ intentionally excluded from clean — re-downloading GGUFs is slow.
 # Use: rm -rf models/  to purge them manually.

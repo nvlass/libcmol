@@ -182,7 +182,8 @@ void cmol_free(cmol_model_t *m);
 /*
  * cmol_session_acquire — obtain a session from the pool.
  *
- * Thread-safe.  Returns NULL if all slots are busy (CMOL_ERR_NO_SESSION);
+ * Thread-safe.  The session always starts with an empty KV cache.
+ * Returns NULL if all slots are busy (CMOL_ERR_NO_SESSION);
  * the caller is responsible for retrying.
  */
 cmol_session_t *cmol_session_acquire(cmol_model_t *m);
