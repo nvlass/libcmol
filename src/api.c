@@ -405,9 +405,8 @@ int cmol_format_chatml_turn(const char *user, char *buf, size_t buf_cap) {
  *
  * Pipeline:
  *   1. Encode prompt → token IDs (written into session->token_buf).
- *   2. Prefill: call cmol_model_forward for each prompt token,
- *      building the KV cache.  Logits are discarded except after the
- *      final prompt token.
+ *   2. Prefill: build the KV cache from the prompt.  Logits are only
+ *      computed for the final prompt token.
  *   3. Generation loop: sample → decode → callback → repeat.
  *      Stop on EOS, max_new_tokens, full context, or callback abort.
  * ====================================================================== */
@@ -448,10 +447,13 @@ cmol_err_t cmol_generate(cmol_session_t          *s,
     int     pos    = s->kvcache.n_tokens;
     int     i;
 
-    for (i = 0; i < n_prompt; i++) {
-        logits = cmol_model_forward(m, s, s->token_buf[i], pos);
+    for (i = 0; i < n_prompt - 1; i++) {
+        cmol_err_t rc = cmol_model_prefill(m, s, s->token_buf[i], pos);
+        if (rc != CMOL_OK) return rc;
         pos++;
     }
+    logits = cmol_model_forward(m, s, s->token_buf[i], pos);
+    pos++;
     s->kvcache.n_tokens = pos;
 
     if (!logits) return CMOL_ERR_INVALID; /* tensor missing */

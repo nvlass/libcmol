@@ -23,6 +23,15 @@ float *cmol_model_forward(const cmol_model_t  *model,
                            int32_t              token,
                            int                  pos);
 
+/*
+ * cmol_model_prefill — as cmol_model_forward, but only fills the KV cache:
+ * skips the final norm and LM head.  For prompt tokens before the last one.
+ */
+cmol_err_t cmol_model_prefill(const cmol_model_t  *model,
+                              struct cmol_session *session,
+                              int32_t              token,
+                              int                  pos);
+
 /* ---- Primitive ops exposed for unit testing --------------------------- */
 
 /* in-place RMSNorm: out[i] = x[i] / rms(x) * w[i] */

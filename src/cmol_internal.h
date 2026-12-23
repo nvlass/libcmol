@@ -183,7 +183,7 @@ typedef void (*cmol_matmul_fn_t)(
 
 typedef struct {
     cmol_matmul_fn_t matmul;
-    const char      *name;    /* "avx512" | "avx2" | "neon" | "scalar"  */
+    const char      *name;    /* avx512|avx2|neon-dotprod|neon|scalar     */
 } cmol_kernels_t;
 
 /* =========================================================================

@@ -41,4 +41,10 @@ void cmol_matmul_neon  (float *out, const void *a, const float *b,
                          int m, int k, int n, cmol_dtype_t dtype);
 #endif
 
+#if defined(__aarch64__)
+/* Requires SDOT — call only when cmol_detect_cpu().dotprod is set. */
+void cmol_matmul_neon_dotprod(float *out, const void *a, const float *b,
+                               int m, int k, int n, cmol_dtype_t dtype);
+#endif
+
 #endif /* CMOL_QUANT_H */

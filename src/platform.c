@@ -121,10 +121,28 @@ cmol_cpu_t cmol_detect_cpu(void) {
 /* ---- AArch64 (Apple Silicon, RPi 3/4 64-bit) ----------------------------- */
 #elif defined(__aarch64__)
 
+#if defined(__APPLE__)
+#  include <sys/types.h>
+#  include <sys/sysctl.h>
+#elif defined(__linux__)
+#  include <sys/auxv.h>
+#  ifndef HWCAP_ASIMDDP
+#    define HWCAP_ASIMDDP (1 << 20)
+#  endif
+#endif
+
 cmol_cpu_t cmol_detect_cpu(void) {
     /* ASIMD (NEON equivalent) is architecturally mandatory on AArch64. */
     cmol_cpu_t cpu = {0};
     cpu.neon = 1;
+#if defined(__APPLE__)
+    int    has = 0;
+    size_t len = sizeof has;
+    if (sysctlbyname("hw.optional.arm.FEAT_DotProd", &has, &len, NULL, 0) == 0)
+        cpu.dotprod = has != 0;
+#elif defined(__linux__)
+    cpu.dotprod = (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+#endif
     return cpu;
 }
 

@@ -43,4 +43,16 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
                         cmol_tensor_t        *tensors,
                         int                   n_tensors);
 
+/* ---- Inner loops exposed for unit testing ----------------------------- */
+
+/* scores[t] = scale * dot(q, k + t*stride)  for t in [0, n) */
+void cmol_attn_scores(float *restrict scores, const float *restrict q,
+                      const float *restrict k, int stride,
+                      int n, int d_head, float scale);
+
+/* out[i] += sum over t in [0, n) of scores[t] * v[t*stride + i] */
+void cmol_attn_weighted_sum(float *restrict out, const float *restrict scores,
+                            const float *restrict v, int stride,
+                            int n, int d_head);
+
 #endif /* CMOL_ATTN_H */

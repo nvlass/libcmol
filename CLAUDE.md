@@ -95,7 +95,10 @@ index = ((layer * max_tokens + pos) * n_kv_heads + h_kv) * d_head
 ### SIMD Dispatch
 
 `cmol_kernels_select()` called once in `cmol_load()`; sets `kn->matmul` function pointer.
-Priority: `avx512f` > `avx2` > `neon` > `scalar`.
+Priority: `avx512f` > `avx2` > `neon-dotprod` > `neon` > `scalar`.
+NEON quantised matmul (n=1) quantises the activation to int8 and uses integer dot products
+like llama.cpp, so its output differs slightly from the float scalar/AVX kernels.
+`neon-dotprod` (SDOT: Apple Silicon, RPi 5) and `neon` (RPi 3/4) agree up to float rounding.
 Each kernel uses `__attribute__((target(...)))` — no global `-march` required at compile time.
 
 ### SmolLM3 Features
@@ -139,7 +142,7 @@ Q6\_K value reconstruction: `lo | (hi << 4) - 32`, range `[-32, 31]`.
 
 `cmol_generate()` pipeline:
 1. `cmol_tokenizer_encode()` prompt → `session->token_buf`
-2. Prefill: `cmol_model_forward(token, pos++)` for each prompt token; `kvcache.n_tokens` updated after
+2. Prefill: `cmol_model_prefill(token, pos++)` (no logits), then `cmol_model_forward()` for the last prompt token; `kvcache.n_tokens` updated after
 3. Sample: `cmol_sample(logits, ...)` → next token; decode → `on_token` callback
 4. Stop on EOS, `max_new_tokens`, full context, or callback returning non-zero
 

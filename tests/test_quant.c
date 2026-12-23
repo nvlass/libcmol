@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <math.h>   /* fabsf */
 
+#include "platform.h"  /* cmol_detect_cpu */
 #include "quant.h"  /* cmol_dequant_row, cmol_matmul_scalar, cmol_kernels_select */
 
 /* =========================================================================
@@ -346,6 +347,7 @@ static void test_kernels_select(void) {
     float B[32] = { 0 };
     int i;
     for (i = 0; i < 32; i++) B[i] = (float)(i + 1);
+    B[31] = 127.0f; /* scale 1.0: exact even for int8-activation kernels */
 
     float ref[4] = { 0 };
     float got[4] = { 0 };
@@ -386,6 +388,119 @@ static void test_edge_cases(void) {
 }
 
 /* =========================================================================
+ * 11. Integer NEON kernels vs the scalar float kernel, on random blocks
+ * ====================================================================== */
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+
+#define IK_ROWS 3
+#define IK_MAXK 4352 /* 2 full 2048-value chunks + one 256-value block */
+
+typedef void (*matmul_fn)(float *, const void *, const float *,
+                          int, int, int, cmol_dtype_t);
+
+static uint32_t ik_rand(void) {
+    static uint32_t s = 2463534242u;
+    s ^= s << 13; s ^= s >> 17; s ^= s << 5;
+    return s;
+}
+
+/* Random payload bytes with sane float16 scales. */
+static void ik_fill(uint8_t *w, size_t n_blocks, size_t bsz, cmol_dtype_t dt) {
+    size_t b, i;
+    for (i = 0; i < n_blocks * bsz; i++) w[i] = (uint8_t)ik_rand();
+    for (b = 0; b < n_blocks; b++) {
+        uint8_t *blk = w + b * bsz;
+        uint16_t d   = f32_to_f16_test(0.001f * (float)(1 + ik_rand() % 50));
+        if (dt == CMOL_DTYPE_Q6_K) {
+            memcpy(blk + 208, &d, 2);
+        } else {
+            memcpy(blk, &d, 2);
+            if (dt == CMOL_DTYPE_Q4_K) {
+                d = f32_to_f16_test(0.001f * (float)(1 + ik_rand() % 50));
+                memcpy(blk + 2, &d, 2);
+            }
+        }
+    }
+}
+
+static void test_neon_int_kernels(void) {
+    SECTION("integer NEON kernels vs scalar");
+
+    static const struct { cmol_dtype_t dt; int bs; size_t bsz; const char *name; }
+    types[] = {
+        { CMOL_DTYPE_Q5_0,  32,  22, "Q5_0" }, { CMOL_DTYPE_Q8_0,  32,  34, "Q8_0" },
+        { CMOL_DTYPE_Q4_K, 256, 144, "Q4_K" }, { CMOL_DTYPE_Q6_K, 256, 210, "Q6_K" },
+    };
+    static const int ks[] = { 256, 768, 2048, IK_MAXK };
+    static uint8_t   w[IK_ROWS * (IK_MAXK / 32) * 34];
+    static float     x[IK_MAXK], row[IK_MAXK];
+
+    matmul_fn   fns[2]   = { cmol_matmul_neon, NULL };
+    const char *names[2] = { "neon", "neon-dotprod" };
+    int n_fns = 1, t, f, ki, mode, i, r;
+#if defined(__aarch64__)
+    if (cmol_detect_cpu().dotprod) fns[n_fns++] = cmol_matmul_neon_dotprod;
+#endif
+
+    for (t = 0; t < 4; t++) {
+        int exact_ok = 1, bound_ok = 1, zero_ok = 1, same_ok = 1;
+        for (ki = 0; ki < 4; ki++) {
+            int    k         = ks[ki];
+            size_t row_bytes = (size_t)(k / types[t].bs) * types[t].bsz;
+            ik_fill(w, (size_t)IK_ROWS * (size_t)(k / types[t].bs),
+                    types[t].bsz, types[t].dt);
+
+            /* mode 0: activations are integers with |max| = 127 per block, so
+             *         int8 quantisation is lossless and results must agree.
+             * mode 1: arbitrary floats; error <= step/2 * sum|w|.
+             * mode 2: all zeros. */
+            for (mode = 0; mode < 3; mode++) {
+                float ref[IK_ROWS], got[2][IK_ROWS];
+                for (i = 0; i < k; i++) {
+                    if (mode == 0)
+                        x[i] = i % 32 == 7 ? -127.0f
+                                           : (float)((int)(ik_rand() % 255) - 127);
+                    else if (mode == 1)
+                        x[i] = (float)((int)(ik_rand() % 20001) - 10000) * 3e-4f;
+                    else
+                        x[i] = 0.0f;
+                }
+                cmol_matmul_scalar(ref, w, x, IK_ROWS, k, 1, types[t].dt);
+                for (f = 0; f < n_fns; f++)
+                    fns[f](got[f], w, x, IK_ROWS, k, 1, types[t].dt);
+
+                for (r = 0; r < IK_ROWS; r++) {
+                    float sum_w = 0.0f, tol;
+                    cmol_dequant_row(w + (size_t)r * row_bytes, row, k, types[t].dt);
+                    for (i = 0; i < k; i++) sum_w += fabsf(row[i]);
+                    tol = mode == 0 ? 127.0f * sum_w * 1e-5f
+                                    : sum_w * (3.0f / 127.0f) * 0.51f;
+                    for (f = 0; f < n_fns; f++) {
+                        float err = fabsf(got[f][r] - ref[r]);
+                        if (mode == 0 && !(err <= tol)) exact_ok = 0;
+                        if (mode == 1 && !(err <= tol)) bound_ok = 0;
+                        if (mode == 2 && got[f][r] != 0.0f) zero_ok = 0;
+                    }
+                    /* per-lane sums are grouped differently: equal up to rounding */
+                    if (n_fns == 2 &&
+                        !(fabsf(got[0][r] - got[1][r]) <= 127.0f * sum_w * 1e-6f))
+                        same_ok = 0;
+                }
+            }
+        }
+        printf("  %s:\n", types[t].name);
+        CHECK(exact_ok, "matches scalar when activations quantise losslessly");
+        CHECK(bound_ok, "within the int8 rounding bound on arbitrary floats");
+        CHECK(zero_ok,  "zero activation gives zero output");
+        if (n_fns == 2) CHECK(same_ok, "neon and neon-dotprod agree to float rounding");
+    }
+    for (f = 0; f < n_fns; f++) printf("         covered: %s\n", names[f]);
+}
+
+#endif /* NEON */
+
+/* =========================================================================
  * main
  * ====================================================================== */
 
@@ -402,6 +517,9 @@ int main(void) {
     test_matmul_q8_0_two_blocks();
     test_kernels_select();
     test_edge_cases();
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    test_neon_int_kernels();
+#endif
 
     printf("\n=== %d/%d passed", g_pass, g_tests);
     if (g_fail) printf(", %d FAILED", g_fail);
