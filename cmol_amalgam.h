@@ -125,7 +125,8 @@ typedef struct {
     float        temperature;    /* 0.0 = greedy                          */
     float        top_p;          /* nucleus cutoff; 1.0 = disabled        */
     int          top_k;          /* 0 = disabled                          */
-    int          max_new_tokens; /* -1 = generate until EOS               */
+    int          max_new_tokens; /* -1 = generate until EOS;              */
+                                 /* 0 = only read the prompt              */
     unsigned int seed;           /* 0 = non-deterministic                 */
     float        repeat_penalty; /* > 1.0 penalises recently-seen tokens; */
                                  /* 1.0 = disabled                        */
@@ -214,6 +215,28 @@ void cmol_session_release(cmol_session_t *s);
  */
 void cmol_session_reset(cmol_session_t *s);
 
+/*
+ * cmol_session_pos / cmol_session_rewind — return to an earlier point of the
+ * conversation without reading everything before it again.
+ *
+ * cmol_session_pos returns the number of tokens read so far.  Passing that
+ * value to cmol_session_rewind later forgets everything read after it, and
+ * ends any generation in progress.  Rewinding is instant.
+ *
+ * For example, read a character description once and reuse it:
+ *
+ *   params.max_new_tokens = 0;
+ *   cmol_generate(s, description, &params, NULL, NULL);
+ *   int start = cmol_session_pos(s);
+ *   ...
+ *   cmol_session_rewind(s, start);
+ *
+ * cmol_session_rewind returns CMOL_ERR_ARGS if `pos` is negative or beyond
+ * the current position.
+ */
+int        cmol_session_pos(const cmol_session_t *s);
+cmol_err_t cmol_session_rewind(cmol_session_t *s, int pos);
+
 /* =========================================================================
  * Inference
  * ====================================================================== */
@@ -230,12 +253,44 @@ void cmol_session_reset(cmol_session_t *s);
  * Returns CMOL_OK on success (including early abort via callback).
  * The prompt tokens are appended to the session's KV cache; call
  * cmol_session_reset() to start a new conversation.
+ * Returns CMOL_ERR_CTX_FULL if the prompt doesn't fit in the space left.
  */
 cmol_err_t cmol_generate(cmol_session_t          *s,
                           const char              *prompt,
                           const cmol_gen_params_t *params,
                           cmol_token_cb_t          on_token,
                           void                    *userdata);
+
+/*
+ * cmol_begin / cmol_step — the same as cmol_generate, one step at a time and
+ * without a callback.  For game loops, schedulers and language bindings.
+ *
+ * cmol_begin prepares the prompt and copies `params`; it does no inference.
+ * Each cmol_step then does at most one forward pass and returns:
+ *
+ *   CMOL_STEP_PROMPT — read one prompt token; nothing generated yet
+ *   CMOL_STEP_TOKEN  — *token is the next token of the reply
+ *   CMOL_STEP_DONE   — finished.  *token is the end-of-sequence token, or -1
+ *                      if max_new_tokens or the context limit was reached
+ *   negative         — a cmol_err_t
+ *
+ * *token is -1 when there is none.  Turn it into text with cmol_decode_token.
+ * You may stop calling cmol_step at any time.  The next cmol_begin continues
+ * the conversation; after a reply that was cut short, an empty prompt
+ * continues that reply.
+ *
+ *   cmol_begin(s, prompt, &params);
+ *   while ((r = cmol_step(s, &tok)) > 0)
+ *       if (r == CMOL_STEP_TOKEN) fputs(cmol_decode_token(m, tok), stdout);
+ */
+#define CMOL_STEP_DONE   0
+#define CMOL_STEP_TOKEN  1
+#define CMOL_STEP_PROMPT 2
+
+cmol_err_t cmol_begin(cmol_session_t          *s,
+                       const char              *prompt,
+                       const cmol_gen_params_t *params);
+int        cmol_step(cmol_session_t *s, int32_t *token);
 
 /* =========================================================================
  * Tokenizer
@@ -641,12 +696,31 @@ struct cmol_model {
  * Session handle  (opaque struct cmol_session in public API)
  * ====================================================================== */
 
+#define CMOL_REPEAT_BUF 128
+
+/* Progress of one cmol_begin() / cmol_step() run. */
+typedef struct {
+    cmol_gen_params_t params;
+    int      active;
+    int      n_prompt;      /* prompt tokens in token_buf                   */
+    int      i_prompt;      /* next one to read                             */
+    int      n_left;        /* tokens still allowed; < 0 = no limit         */
+    int32_t  pending;       /* returned to the caller but not yet in the KV
+                               cache; -1 = none.  Outlives the run.         */
+    uint64_t rng[4];
+    int32_t  repeat_buf[CMOL_REPEAT_BUF]; /* ring buffer of recent tokens   */
+    int      repeat_n;      /* window size                                  */
+    int      repeat_head;   /* next write position (wraps)                  */
+    int      repeat_fill;   /* valid entries                                */
+} cmol_gen_t;
+
 struct cmol_session {
     cmol_model_t   *model;
     cmol_kvcache_t  kvcache;
     float          *scratch;       /* activation scratch for one chunk    */
     size_t          scratch_size;  /* bytes allocated                     */
-    int32_t        *token_buf;     /* temp token array for cmol_generate  */
+    cmol_gen_t      gen;
+    int32_t        *token_buf;     /* prompt tokens being read            */
     int             token_buf_cap; /* capacity in tokens (= cfg.max_ctx)  */
     int             slot;          /* index in model->session_slots       */
 };
@@ -1022,8 +1096,6 @@ uint64_t cmol_rng_next(uint64_t state[4]);
  * `n_tokens` — number of valid entries in `tokens` (≤ CMOL_REPEAT_BUF).
  * `penalty`  — multiplier; values ≤ 1.0f are a no-op.
  */
-#define CMOL_REPEAT_BUF 128
-
 void cmol_apply_repeat_penalty(float *logits, int vocab_size,
                                 const int32_t *tokens, int n_tokens,
                                 float penalty);
@@ -4966,7 +5038,21 @@ void cmol_session_release(cmol_session_t *s) {
 void cmol_session_reset(cmol_session_t *s) {
     if (!s) return;
     s->kvcache.n_tokens = 0;
+    s->gen.active  = 0;
+    s->gen.pending = -1;
     /* scratch intentionally not zeroed — overwritten on next forward pass */
+}
+
+int cmol_session_pos(const cmol_session_t *s) {
+    return s ? s->kvcache.n_tokens : (int)CMOL_ERR_ARGS;
+}
+
+cmol_err_t cmol_session_rewind(cmol_session_t *s, int pos) {
+    if (!s || pos < 0 || pos > s->kvcache.n_tokens) return CMOL_ERR_ARGS;
+    s->kvcache.n_tokens = pos; /* later entries are never read, only replaced */
+    s->gen.active  = 0;
+    s->gen.pending = -1;
+    return CMOL_OK;
 }
 
 /* =========================================================================
@@ -5034,131 +5120,140 @@ int cmol_format_chatml_turn(const char *user, char *buf, size_t buf_cap) {
 }
 
 /* =========================================================================
- * cmol_generate
+ * Generation
  *
- * Pipeline:
- *   1. Encode prompt → token IDs (written into session->token_buf).
- *   2. Prefill: build the KV cache from the prompt.  Logits are only
- *      computed for the final prompt token.
- *   3. Generation loop: sample → decode → callback → repeat.
- *      Stop on EOS, max_new_tokens, full context, or callback abort.
+ * cmol_begin() encodes the prompt; every cmol_step() then does at most one
+ * forward pass: a prompt token, or the previously sampled token followed by
+ * sampling the next one.  cmol_generate() is a loop over the two.
  * ====================================================================== */
+
+static void gen_remember(cmol_gen_t *g, int32_t token) {
+    g->repeat_buf[g->repeat_head] = token;
+    g->repeat_head = (g->repeat_head + 1) % g->repeat_n;
+    if (g->repeat_fill < g->repeat_n) g->repeat_fill++;
+}
+
+cmol_err_t cmol_begin(cmol_session_t *s, const char *prompt,
+                       const cmol_gen_params_t *params) {
+    static const cmol_gen_params_t def_params = CMOL_DEFAULT_PARAMS;
+
+    if (!s || !prompt) return CMOL_ERR_ARGS;
+
+    const cmol_tokenizer_t *tok   = &s->model->tokenizer;
+    cmol_gen_t             *g     = &s->gen;
+    int                     avail = s->kvcache.max_tokens - s->kvcache.n_tokens;
+    int                     carry = g->pending >= 0;
+    int                     n = 0, i;
+
+    g->active = 0;
+    if (avail <= carry) return CMOL_ERR_CTX_FULL;
+
+    if (carry) s->token_buf[0] = g->pending;
+    if (prompt[0] != '\0') {
+        n = cmol_tokenizer_encode(tok, prompt, s->token_buf + carry,
+                                  s->token_buf_cap - carry,
+                                  tok->add_bos && !carry && s->kvcache.n_tokens == 0);
+        if (n < 0) return (cmol_err_t)n;
+    }
+    n += carry;
+    if (n > avail) return CMOL_ERR_CTX_FULL;
+
+    g->params   = params ? *params : def_params;
+    g->n_prompt = n;
+    g->i_prompt = 0;
+    g->n_left   = g->params.max_new_tokens;
+    g->pending  = -1;
+    g->active   = n > 0;
+    cmol_rng_seed(g->rng, g->params.seed);
+
+    g->repeat_n = g->params.repeat_last_n;
+    if (g->repeat_n <= 0 || g->repeat_n > CMOL_REPEAT_BUF)
+        g->repeat_n = CMOL_REPEAT_BUF;
+    g->repeat_head = g->repeat_fill = 0;
+    for (i = n > g->repeat_n ? n - g->repeat_n : 0; i < n; i++)
+        gen_remember(g, s->token_buf[i]);
+
+    return CMOL_OK;
+}
+
+int cmol_step(cmol_session_t *s, int32_t *token) {
+    if (token) *token = -1;
+    if (!s) return CMOL_ERR_ARGS;
+
+    cmol_model_t *m   = s->model;
+    cmol_gen_t   *g   = &s->gen;
+    int           pos = s->kvcache.n_tokens;
+    int32_t       next;
+    float        *logits;
+
+    if (!g->active) return CMOL_STEP_DONE;
+
+    if (g->i_prompt < g->n_prompt) {
+        int last = g->i_prompt == g->n_prompt - 1;
+        next = s->token_buf[g->i_prompt];
+        if (!last || g->n_left == 0) {
+            cmol_err_t rc = cmol_model_prefill(m, s, next, pos);
+            if (rc != CMOL_OK) { g->active = 0; return rc; }
+            g->i_prompt++;
+            s->kvcache.n_tokens = pos + 1;
+            if (!last) return CMOL_STEP_PROMPT;
+            g->active = 0;
+            return CMOL_STEP_DONE;
+        }
+        g->i_prompt++;
+    } else {
+        if (g->n_left == 0 || pos >= s->kvcache.max_tokens) {
+            g->active = 0;
+            return CMOL_STEP_DONE;
+        }
+        next = g->pending;
+    }
+
+    logits = cmol_model_forward(m, s, next, pos);
+    if (!logits) { g->active = 0; return CMOL_ERR_INVALID; }
+    s->kvcache.n_tokens = pos + 1;
+    g->pending = -1;
+
+    if (g->params.repeat_penalty > 1.0f)
+        cmol_apply_repeat_penalty(logits, m->hparams.vocab_size, g->repeat_buf,
+                                  g->repeat_fill, g->params.repeat_penalty);
+    next = cmol_sample(logits, m->hparams.vocab_size, &g->params, g->rng);
+    if (token) *token = next;
+
+    if (m->tokenizer.eos_id >= 0 && next == m->tokenizer.eos_id) {
+        g->active = 0;
+        return CMOL_STEP_DONE;
+    }
+
+    gen_remember(g, next);
+    g->pending = next;
+    if (g->n_left > 0) g->n_left--;
+    return CMOL_STEP_TOKEN;
+}
 
 cmol_err_t cmol_generate(cmol_session_t          *s,
                           const char              *prompt,
                           const cmol_gen_params_t *params,
                           cmol_token_cb_t          on_token,
                           void                    *userdata) {
-    static const cmol_gen_params_t def_params = CMOL_DEFAULT_PARAMS;
-
-    if (!s || !prompt) return CMOL_ERR_ARGS;
-    if (!params) params = &def_params;
-
-    cmol_model_t          *m  = s->model;
-    const cmol_hparams_t  *hp = &m->hparams;
-
-    /* Context capacity check */
-    if (s->kvcache.n_tokens >= s->kvcache.max_tokens)
-        return CMOL_ERR_CTX_FULL;
-
-    /* ── 1. Encode prompt ────────────────────────────────────────────────── */
-    int n_prompt = cmol_tokenizer_encode(
-            &m->tokenizer, prompt,
-            s->token_buf, s->token_buf_cap,
-            m->tokenizer.add_bos);
-    if (n_prompt < 0)  return (cmol_err_t)n_prompt;
-    if (n_prompt == 0) return CMOL_OK;
-
-    /* Clamp to available context */
-    {
-        int avail = s->kvcache.max_tokens - s->kvcache.n_tokens;
-        if (n_prompt > avail) n_prompt = avail;
-    }
-
-    /* ── 2. Prefill: forward pass for each prompt token ─────────────────── */
-    float  *logits = NULL;
-    int     pos    = s->kvcache.n_tokens;
-    int     i;
-
-    for (i = 0; i < n_prompt - 1; i++) {
-        cmol_err_t rc = cmol_model_prefill(m, s, s->token_buf[i], pos);
-        if (rc != CMOL_OK) return rc;
-        pos++;
-    }
-    logits = cmol_model_forward(m, s, s->token_buf[i], pos);
-    pos++;
-    s->kvcache.n_tokens = pos;
-
-    if (!logits) return CMOL_ERR_INVALID; /* tensor missing */
-
-    /* ── 3. Generation loop ──────────────────────────────────────────────── */
-    int     max_new = params->max_new_tokens;
-    if (max_new < 0) max_new = s->kvcache.max_tokens; /* generate until EOS */
-
-    /* Seed RNG once for this call */
-    uint64_t rng[4];
-    cmol_rng_seed(rng, params->seed);
-
-    /* Repetition-penalty ring buffer — seed with tail of prompt tokens */
-    int32_t repeat_buf[CMOL_REPEAT_BUF];
-    int     repeat_head = 0;   /* next write position (wraps)  */
-    int     repeat_fill = 0;   /* entries currently valid       */
-    int     last_n      = params->repeat_last_n;
-    if (last_n <= 0 || last_n > CMOL_REPEAT_BUF) last_n = CMOL_REPEAT_BUF;
-    {
-        int seed_n = n_prompt < last_n ? n_prompt : last_n;
-        for (i = 0; i < seed_n; i++)
-            repeat_buf[i] = s->token_buf[n_prompt - seed_n + i];
-        repeat_head = seed_n % last_n;
-        repeat_fill = seed_n;
-    }
-
-    int n_generated = 0;
+    cmol_err_t err = cmol_begin(s, prompt, params);
+    if (err != CMOL_OK) return err;
 
     for (;;) {
-        /* ── Repetition penalty (applied before temperature / softmax) ── */
-        if (params->repeat_penalty > 1.0f && repeat_fill > 0)
-            cmol_apply_repeat_penalty(logits, hp->vocab_size,
-                                      repeat_buf, repeat_fill,
-                                      params->repeat_penalty);
+        int32_t token;
+        int     r = cmol_step(s, &token);
+        if (r < 0) return (cmol_err_t)r;
 
-        /* ── Sample next token ─────────────────────────────────────────── */
-        int32_t next_tok = cmol_sample(logits, hp->vocab_size, params, rng);
-
-        /* ── Decode + fire callback ────────────────────────────────────── */
-        int is_eos = (m->tokenizer.eos_id >= 0 &&
-                      next_tok == m->tokenizer.eos_id);
-
-        if (on_token) {
-            const char *piece = cmol_tokenizer_decode_token(&m->tokenizer,
-                                                             next_tok);
-            size_t len = piece ? strlen(piece) : 0;
-            int stop = on_token(piece ? piece : "", len, is_eos, userdata);
-            if (stop) break; /* caller aborted */
+        if (token >= 0 && on_token) {
+            const char *piece = cmol_decode_token(s->model, token);
+            if (!piece) piece = "";
+            if (on_token(piece, strlen(piece), r == CMOL_STEP_DONE, userdata)) {
+                s->gen.active = 0;
+                return CMOL_OK;
+            }
         }
-
-        if (is_eos) break;
-
-        /* ── Push generated token into repeat window ──────────────────── */
-        repeat_buf[repeat_head] = next_tok;
-        repeat_head = (repeat_head + 1) % last_n;
-        if (repeat_fill < last_n) repeat_fill++;
-
-        n_generated++;
-        if (max_new > 0 && n_generated >= max_new) break;
-
-        /* ── Context full? ─────────────────────────────────────────────── */
-        if (pos >= s->kvcache.max_tokens) break;
-
-        /* ── Forward pass for the sampled token ───────────────────────── */
-        logits = cmol_model_forward(m, s, next_tok, pos);
-        pos++;
-        s->kvcache.n_tokens = pos;
-
-        if (!logits) return CMOL_ERR_INVALID;
+        if (r == CMOL_STEP_DONE) return CMOL_OK;
     }
-
-    return CMOL_OK;
 }
 
 #endif /* CMOL_IMPLEMENTATION */
