@@ -26,7 +26,12 @@ void cmol_dequant_row(const void *src, float *dst, int n, cmol_dtype_t dtype);
 
 /* ---- Kernel implementations (one per SIMD level) ---------------------- */
 
+/* Float reference: exact, slow, never selected. */
 void cmol_matmul_scalar(float *out, const void *a, const float *b,
+                         int m, int k, int n, cmol_dtype_t dtype);
+
+/* Portable integer kernel (SMLAD on ARMv6): the fallback without SIMD. */
+void cmol_matmul_int   (float *out, const void *a, const float *b,
                          int m, int k, int n, cmol_dtype_t dtype);
 
 #if defined(__x86_64__) || defined(_M_X64)

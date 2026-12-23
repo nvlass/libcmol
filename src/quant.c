@@ -376,6 +376,232 @@ void cmol_matmul_scalar(float *out, const void *a, const float *b,
 }
 
 /* =========================================================================
+ * Portable integer matmul (quantised weights, n == 1)
+ *
+ * For CPUs without a SIMD kernel, where dequantising every weight to float is
+ * the bottleneck.  Same scheme as the NEON integer kernels: quantise the
+ * activation to int8 once per call, then take integer dot products.
+ *
+ * Every format is unpacked four weights at a time into a 32-bit word of
+ * unsigned bytes; the bias that makes them unsigned is removed afterwards
+ * through act->sums.  int_dot4 is the only operation with an ARMv6 version.
+ * Assumes little-endian, like the rest of the GGUF code.
+ * ====================================================================== */
+
+#define INT_CHUNK 2048 /* activation values per pass; multiple of 256 */
+
+typedef struct {
+    float   d[INT_CHUNK / 32];     /* scale per 32 (Q5_0/Q8_0) or 256 values */
+    int16_t sums[INT_CHUNK / 16];  /* sum of each 16 values                  */
+    int16_t q[INT_CHUNK];          /* int8 range; order within 4: INT_SLOT   */
+} int_act_t;
+
+static inline uint32_t int_load32(const void *p) {
+    uint32_t w;
+    memcpy(&w, p, sizeof w);
+    return w;
+}
+
+#if defined(__ARM_FEATURE_SIMD32) && defined(__GNUC__)
+
+#define INT_KERNEL_NAME "int-smlad"
+/* ARM11 has no hardware prefetcher: ~25% less time on a Pi Zero, flat from 96
+ * to 256 bytes ahead.  Gains nothing, or slows things down, on an Apple M1. */
+#define INT_PREFETCH(p) __builtin_prefetch((const char *)(p) + 128)
+/* Stored as 0,2,1,3 so each word pairs up with alternate bytes of v. */
+#define INT_SLOT(j) (((j) & ~3) | (((j) & 1) << 1) | (((j) >> 1) & 1))
+
+/* Inline asm: GCC only gained __smlad() long after __ARM_FEATURE_SIMD32. */
+static inline int32_t int_smlad(int32_t acc, uint32_t a, uint32_t b) {
+    int32_t r;
+    __asm__("smlad %0, %1, %2, %3" : "=r"(r) : "r"(a), "r"(b), "r"(acc));
+    return r;
+}
+
+static inline int32_t int_dot4(int32_t acc, uint32_t v, const int16_t *x) {
+    acc = int_smlad(acc, v        & 0x00FF00FFu, int_load32(x));
+    return int_smlad(acc, (v >> 8) & 0x00FF00FFu, int_load32(x + 2));
+}
+
+#else
+
+#define INT_KERNEL_NAME "int"
+#define INT_PREFETCH(p) ((void)0)
+#define INT_SLOT(j) (j)
+
+static inline int32_t int_dot4(int32_t acc, uint32_t v, const int16_t *x) {
+    return acc + (int32_t)( v        & 0xFFu) * x[0]
+               + (int32_t)((v >>  8) & 0xFFu) * x[1]
+               + (int32_t)((v >> 16) & 0xFFu) * x[2]
+               + (int32_t)( v >> 24         ) * x[3];
+}
+
+#endif
+
+static void int_quantise_act(int_act_t *act, const float *x, int len, int bs) {
+    int i, j;
+    for (i = 0; i < len; i += bs) {
+        float amax = 0.0f, inv;
+        for (j = 0; j < bs; j++) {
+            float v = x[i + j] < 0.0f ? -x[i + j] : x[i + j];
+            if (v > amax) amax = v;
+        }
+        inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        act->d[i / bs] = amax / 127.0f;
+        for (j = 0; j < bs; j++) {
+            float v = x[i + j] * inv;
+            act->q[i + INT_SLOT(j)] = (int16_t)(v + (v < 0.0f ? -0.5f : 0.5f));
+        }
+    }
+    for (i = 0; i < len; i += 16) {
+        int32_t s = 0;
+        for (j = 0; j < 16; j++) s += act->q[i + j];
+        act->sums[i / 16] = (int16_t)s;
+    }
+}
+
+static float int_row_q8_0(const q8_0_block_t *w, const int_act_t *act, int nb) {
+    const int16_t *x = act->q, *sums = act->sums;
+    float acc = 0.0f;
+    int   i, j;
+    for (i = 0; i < nb; i++, x += 32, sums += 2) {
+        int32_t s = 0;
+        INT_PREFETCH(w + i);
+        for (j = 0; j < 32; j += 4)
+            s = int_dot4(s, int_load32(w[i].qs + j) ^ 0x80808080u, x + j);
+        s   -= 128 * (sums[0] + sums[1]);
+        acc += f16_to_f32(w[i].d) * act->d[i] * (float)s;
+    }
+    return acc;
+}
+
+static float int_row_q5_0(const q5_0_block_t *w, const int_act_t *act, int nb) {
+    /* four bits -> bit 4 of four bytes */
+    static const uint32_t bit4[16] = {
+        0x00000000u, 0x00000010u, 0x00001000u, 0x00001010u,
+        0x00100000u, 0x00100010u, 0x00101000u, 0x00101010u,
+        0x10000000u, 0x10000010u, 0x10001000u, 0x10001010u,
+        0x10100000u, 0x10100010u, 0x10101000u, 0x10101010u,
+    };
+    const int16_t *x = act->q, *sums = act->sums;
+    float acc = 0.0f;
+    int   i, j;
+    for (i = 0; i < nb; i++, x += 32, sums += 2) {
+        uint32_t qh = int_load32(w[i].qh);
+        int32_t  lo = 0, hi = 0;
+        INT_PREFETCH(w + i);
+        for (j = 0; j < 16; j += 4, qh >>= 4) {
+            uint32_t q = int_load32(w[i].qs + j);
+            lo = int_dot4(lo, ( q       & 0x0F0F0F0Fu) | bit4[ qh        & 15u], x + j);
+            hi = int_dot4(hi, ((q >> 4) & 0x0F0F0F0Fu) | bit4[(qh >> 16) & 15u], x + j + 16);
+        }
+        lo  += hi - 16 * (sums[0] + sums[1]);
+        acc += f16_to_f32(w[i].d) * act->d[i] * (float)lo;
+    }
+    return acc;
+}
+
+static float int_row_q4_k(const q4_k_block_t *w, const int_act_t *act, int nb) {
+    const int16_t *x = act->q, *sums = act->sums;
+    float acc = 0.0f;
+    int   i, p, j;
+    for (i = 0; i < nb; i++) {
+        int32_t dot = 0, mins = 0;
+        for (p = 0; p < 4; p++, x += 64, sums += 4) {
+            const uint8_t *qs = w[i].qs + p * 32;
+            int32_t lo = 0, hi = 0;
+            uint8_t sc0, mn0, sc1, mn1;
+            INT_PREFETCH(qs);
+            q4k_get_scale_min(2 * p,     w[i].scales, &sc0, &mn0);
+            q4k_get_scale_min(2 * p + 1, w[i].scales, &sc1, &mn1);
+            for (j = 0; j < 32; j += 4) {
+                uint32_t q = int_load32(qs + j);
+                lo = int_dot4(lo,  q       & 0x0F0F0F0Fu, x + j);
+                hi = int_dot4(hi, (q >> 4) & 0x0F0F0F0Fu, x + j + 32);
+            }
+            dot  += lo * sc0 + hi * sc1;
+            mins += (sums[0] + sums[1]) * mn0 + (sums[2] + sums[3]) * mn1;
+        }
+        acc += act->d[i] * (f16_to_f32(w[i].d) * (float)dot
+                            - f16_to_f32(w[i].dmin) * (float)mins);
+    }
+    return acc;
+}
+
+static float int_row_q6_k(const q6_k_block_t *w, const int_act_t *act, int nb) {
+    const uint32_t m4 = 0x0F0F0F0Fu, m2 = 0x30303030u;
+    const int16_t *x = act->q, *sums = act->sums;
+    float acc = 0.0f;
+    int   i, g, j;
+    for (i = 0; i < nb; i++, x += 256, sums += 16) {
+        int32_t dot = 0;
+        /* 4 groups of 16 columns; each column holds 4 values (see dequant). */
+        for (g = 0; g < 4; g++) {
+            const uint8_t *ql = w[i].ql + (g >> 1) * 64 + (g & 1) * 16;
+            const uint8_t *qh = w[i].qh + g * 16;
+            int            s0 = (g >> 1) * 8 + (g & 1);  /* first 16-value run */
+            const int16_t *xg = x + s0 * 16;
+            const int16_t *sm = sums + s0;
+            const int8_t  *sc = w[i].scales + s0;
+            int32_t        a = 0, b = 0, c = 0, d = 0;
+            INT_PREFETCH(ql);
+            INT_PREFETCH(ql + 32);
+            INT_PREFETCH(qh);
+            for (j = 0; j < 16; j += 4) {
+                uint32_t l0 = int_load32(ql + j), l1 = int_load32(ql + j + 32);
+                uint32_t h  = int_load32(qh + j);
+                a = int_dot4(a, ( l0       & m4) | ((h << 4) & m2), xg + j);
+                b = int_dot4(b, ( l1       & m4) | ((h << 2) & m2), xg + j + 32);
+                c = int_dot4(c, ((l0 >> 4) & m4) | ( h       & m2), xg + j + 64);
+                d = int_dot4(d, ((l1 >> 4) & m4) | ((h >> 2) & m2), xg + j + 96);
+            }
+            dot += sc[0] * (a - 32 * sm[0]) + sc[2] * (b - 32 * sm[2])
+                 + sc[4] * (c - 32 * sm[4]) + sc[6] * (d - 32 * sm[6]);
+        }
+        acc += act->d[i] * f16_to_f32(w[i].d) * (float)dot;
+    }
+    return acc;
+}
+
+void cmol_matmul_int(float *out, const void *a, const float *b,
+                      int m, int k, int n, cmol_dtype_t dtype) {
+    size_t    bsz, row_bytes;
+    int       bs = block_params(dtype, &bsz);
+    int_act_t act;
+    int       k0, mi;
+
+    if (n != 1 || bs <= 1) {
+        cmol_matmul_scalar(out, a, b, m, k, n, dtype);
+        return;
+    }
+
+    row_bytes = (size_t)(k / bs) * bsz;
+    k -= k % bs;
+    for (mi = 0; mi < m; mi++) out[mi] = 0.0f;
+
+    for (k0 = 0; k0 < k; k0 += INT_CHUNK) {
+        int            len = k - k0 < INT_CHUNK ? k - k0 : INT_CHUNK;
+        int            nb  = len / bs;
+        const uint8_t *w   = (const uint8_t *)a + (size_t)(k0 / bs) * bsz;
+
+        int_quantise_act(&act, b + k0, len, bs);
+        for (mi = 0; mi < m; mi++, w += row_bytes) {
+            switch (dtype) {
+            case CMOL_DTYPE_Q5_0:
+                out[mi] += int_row_q5_0((const q5_0_block_t *)w, &act, nb); break;
+            case CMOL_DTYPE_Q8_0:
+                out[mi] += int_row_q8_0((const q8_0_block_t *)w, &act, nb); break;
+            case CMOL_DTYPE_Q4_K:
+                out[mi] += int_row_q4_k((const q4_k_block_t *)w, &act, nb); break;
+            case CMOL_DTYPE_Q6_K:
+                out[mi] += int_row_q6_k((const q6_k_block_t *)w, &act, nb); break;
+            default: break;
+            }
+        }
+    }
+}
+
+/* =========================================================================
  * AVX2 matmul  (x86-64, compiled with target("avx2,fma"))
  *
  * Dequantises one block at a time into a 256-element float buffer, then
@@ -981,7 +1207,7 @@ cmol_kernels_t cmol_kernels_select(void) {
 #endif
 
     (void)cpu;
-    kn.matmul = cmol_matmul_scalar;
-    kn.name   = "scalar";
+    kn.matmul = cmol_matmul_int;
+    kn.name   = INT_KERNEL_NAME;
     return kn;
 }

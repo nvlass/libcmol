@@ -630,7 +630,7 @@ cmol_err_t cmol_gguf_peek(const char     *path,
 
     /* Architecture prefix — updated when we see general.architecture */
     char arch[32] = "llama";
-    strncpy(hp.arch, arch, sizeof(hp.arch) - 1);
+    memcpy(hp.arch, arch, sizeof hp.arch);
 
     for (uint64_t i = 0; i < n_kv && !c.err; i++) {
         /* Read key manually (no arena needed for peek) */
@@ -655,7 +655,7 @@ cmol_err_t cmol_gguf_peek(const char     *path,
             if (!c.err && alen < sizeof arch && gcur_check(&c, (size_t)alen)) {
                 memcpy(arch, c.base + c.pos, (size_t)alen);
                 arch[alen] = '\0';
-                strncpy(hp.arch, arch, sizeof(hp.arch) - 1);
+                memcpy(hp.arch, arch, sizeof hp.arch);
                 c.pos += (size_t)alen;
             } else {
                 /* alen was already consumed; no supported name is this long */

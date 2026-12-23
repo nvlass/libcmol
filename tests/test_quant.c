@@ -388,10 +388,8 @@ static void test_edge_cases(void) {
 }
 
 /* =========================================================================
- * 11. Integer NEON kernels vs the scalar float kernel, on random blocks
+ * 11. Integer kernels (portable, NEON) vs the scalar float kernel, on random blocks
  * ====================================================================== */
-
-#if defined(__ARM_NEON) || defined(__aarch64__)
 
 #define IK_ROWS 3
 #define IK_MAXK 4352 /* 2 full 2048-value chunks + one 256-value block */
@@ -424,8 +422,8 @@ static void ik_fill(uint8_t *w, size_t n_blocks, size_t bsz, cmol_dtype_t dt) {
     }
 }
 
-static void test_neon_int_kernels(void) {
-    SECTION("integer NEON kernels vs scalar");
+static void test_int_kernels(void) {
+    SECTION("integer kernels vs scalar");
 
     static const struct { cmol_dtype_t dt; int bs; size_t bsz; const char *name; }
     types[] = {
@@ -436,9 +434,12 @@ static void test_neon_int_kernels(void) {
     static uint8_t   w[IK_ROWS * (IK_MAXK / 32) * 34];
     static float     x[IK_MAXK], row[IK_MAXK];
 
-    matmul_fn   fns[2]   = { cmol_matmul_neon, NULL };
-    const char *names[2] = { "neon", "neon-dotprod" };
+    matmul_fn   fns[3]   = { cmol_matmul_int, NULL, NULL };
+    const char *names[3] = { "int", "neon", "neon-dotprod" };
     int n_fns = 1, t, f, ki, mode, i, r;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    fns[n_fns++] = cmol_matmul_neon;
+#endif
 #if defined(__aarch64__)
     if (cmol_detect_cpu().dotprod) fns[n_fns++] = cmol_matmul_neon_dotprod;
 #endif
@@ -456,7 +457,7 @@ static void test_neon_int_kernels(void) {
              * mode 1: arbitrary floats; error <= step/2 * sum|w|.
              * mode 2: all zeros. */
             for (mode = 0; mode < 3; mode++) {
-                float ref[IK_ROWS], got[2][IK_ROWS];
+                float ref[IK_ROWS], got[3][IK_ROWS];
                 for (i = 0; i < k; i++) {
                     if (mode == 0)
                         x[i] = i % 32 == 7 ? -127.0f
@@ -483,9 +484,9 @@ static void test_neon_int_kernels(void) {
                         if (mode == 2 && got[f][r] != 0.0f) zero_ok = 0;
                     }
                     /* per-lane sums are grouped differently: equal up to rounding */
-                    if (n_fns == 2 &&
-                        !(fabsf(got[0][r] - got[1][r]) <= 127.0f * sum_w * 1e-6f))
-                        same_ok = 0;
+                    for (f = 1; f < n_fns; f++)
+                        if (!(fabsf(got[0][r] - got[f][r]) <= 127.0f * sum_w * 1e-6f))
+                            same_ok = 0;
                 }
             }
         }
@@ -493,12 +494,10 @@ static void test_neon_int_kernels(void) {
         CHECK(exact_ok, "matches scalar when activations quantise losslessly");
         CHECK(bound_ok, "within the int8 rounding bound on arbitrary floats");
         CHECK(zero_ok,  "zero activation gives zero output");
-        if (n_fns == 2) CHECK(same_ok, "neon and neon-dotprod agree to float rounding");
+        if (n_fns > 1) CHECK(same_ok, "integer kernels agree to float rounding");
     }
     for (f = 0; f < n_fns; f++) printf("         covered: %s\n", names[f]);
 }
-
-#endif /* NEON */
 
 /* =========================================================================
  * main
@@ -517,9 +516,7 @@ int main(void) {
     test_matmul_q8_0_two_blocks();
     test_kernels_select();
     test_edge_cases();
-#if defined(__ARM_NEON) || defined(__aarch64__)
-    test_neon_int_kernels();
-#endif
+    test_int_kernels();
 
     printf("\n=== %d/%d passed", g_pass, g_tests);
     if (g_fail) printf(", %d FAILED", g_fail);
