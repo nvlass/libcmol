@@ -895,6 +895,15 @@ float *cmol_model_forward(const cmol_model_t  *model,
                            int32_t              token,
                            int                  pos);
 
+/*
+ * cmol_model_prefill — as cmol_model_forward, but only fills the KV cache:
+ * skips the final norm and LM head.  For prompt tokens before the last one.
+ */
+cmol_err_t cmol_model_prefill(const cmol_model_t  *model,
+                              struct cmol_session *session,
+                              int32_t              token,
+                              int                  pos);
+
 /* ---- Primitive ops exposed for unit testing --------------------------- */
 
 /* in-place RMSNorm: out[i] = x[i] / rms(x) * w[i] */
@@ -3533,17 +3542,19 @@ void cmol_rope_apply(float *q, float *k,
 }
 
 /* =========================================================================
- * cmol_model_forward
+ * cmol_model_forward / cmol_model_prefill
  *
- * Full transformer forward pass for one token at position `pos`.
- * Returns a pointer into session->scratch holding logits[vocab_size], or
- * NULL if any required tensor is missing.
+ * Transformer forward pass for one token at position `pos`.
+ * Returns a pointer to logits[vocab_size] in session->scratch, or NULL if any
+ * required tensor is missing.  With want_logits == 0 the logits are not
+ * computed and the returned pointer only signals success.
  * ====================================================================== */
 
-float *cmol_model_forward(const cmol_model_t  *model,
-                           struct cmol_session *session,
-                           int32_t              token,
-                           int                  pos) {
+static float *model_run(const cmol_model_t  *model,
+                        struct cmol_session *session,
+                        int32_t              token,
+                        int                  pos,
+                        int                  want_logits) {
     if (!model || !session) return NULL;
 
     const cmol_hparams_t *hp       = &model->hparams;
@@ -3626,6 +3637,8 @@ float *cmol_model_forward(const cmol_model_t  *model,
         { int i; for (i = 0; i < d; i++) x[i] += attn_out[i]; }
     }
 
+    if (!want_logits) return logits;
+
     /* ── 3. Final RMSNorm + LM head ─────────────────────────────────── */
     cmol_tensor_t *output_norm =
         cmol__find_tensor(tensors, n_tens, "output_norm.weight");
@@ -3640,6 +3653,20 @@ float *cmol_model_forward(const cmol_model_t  *model,
                hp->vocab_size, d, 1, lm_head->dtype);
 
     return logits;
+}
+
+float *cmol_model_forward(const cmol_model_t  *model,
+                           struct cmol_session *session,
+                           int32_t              token,
+                           int                  pos) {
+    return model_run(model, session, token, pos, 1);
+}
+
+cmol_err_t cmol_model_prefill(const cmol_model_t  *model,
+                              struct cmol_session *session,
+                              int32_t              token,
+                              int                  pos) {
+    return model_run(model, session, token, pos, 0) ? CMOL_OK : CMOL_ERR_INVALID;
 }
 
 /* ===== src/attn.c ===== */
@@ -4463,9 +4490,8 @@ int cmol_format_chatml_turn(const char *user, char *buf, size_t buf_cap) {
  *
  * Pipeline:
  *   1. Encode prompt → token IDs (written into session->token_buf).
- *   2. Prefill: call cmol_model_forward for each prompt token,
- *      building the KV cache.  Logits are discarded except after the
- *      final prompt token.
+ *   2. Prefill: build the KV cache from the prompt.  Logits are only
+ *      computed for the final prompt token.
  *   3. Generation loop: sample → decode → callback → repeat.
  *      Stop on EOS, max_new_tokens, full context, or callback abort.
  * ====================================================================== */
@@ -4506,10 +4532,13 @@ cmol_err_t cmol_generate(cmol_session_t          *s,
     int     pos    = s->kvcache.n_tokens;
     int     i;
 
-    for (i = 0; i < n_prompt; i++) {
-        logits = cmol_model_forward(m, s, s->token_buf[i], pos);
+    for (i = 0; i < n_prompt - 1; i++) {
+        cmol_err_t rc = cmol_model_prefill(m, s, s->token_buf[i], pos);
+        if (rc != CMOL_OK) return rc;
         pos++;
     }
+    logits = cmol_model_forward(m, s, s->token_buf[i], pos);
+    pos++;
     s->kvcache.n_tokens = pos;
 
     if (!logits) return CMOL_ERR_INVALID; /* tensor missing */
