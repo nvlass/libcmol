@@ -55,6 +55,8 @@ make test      # build and run all tests
 make amalgamate # generate single-header cmol_amalgam.h
 ```
 
+The fastest kernel for the CPU is picked automatically. When compiling the single header yourself on 32-bit Raspberry Pi OS, add `-march=native`: the compiler targets the original Pi by default, which leaves out NEON on newer boards.
+
 ## Status
 
 Under active development. See [PLAN.md](PLAN.md) for the implementation roadmap.
