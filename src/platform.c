@@ -3,13 +3,32 @@
  * Included by src/cmol.c (unity build); do not compile standalone.
  */
 
+/* MADV_SEQUENTIAL is a Linux/BSD extension not visible under strict C99.
+ * _DEFAULT_SOURCE (glibc >= 2.19) or _BSD_SOURCE re-exposes it without
+ * pulling in the full GNU namespace.  Define before any system header. */
+#ifndef _DEFAULT_SOURCE
+#  define _DEFAULT_SOURCE
+#endif
+#ifndef _BSD_SOURCE          /* older glibc (< 2.19, e.g. Raspbian Wheezy) */
+#  define _BSD_SOURCE
+#endif
+
 #include "platform.h"
 
 /* =========================================================================
  * Memory-mapped file
  * ====================================================================== */
 
-#ifdef _WIN32
+#if defined(CMOL_NO_FILES)
+
+cmol_err_t cmol_mmap_open(const char *path, cmol_mmap_t *out) {
+    (void)path; (void)out;
+    return CMOL_ERR_UNSUPPORTED;
+}
+
+void cmol_mmap_close(cmol_mmap_t *m) { (void)m; }
+
+#elif defined(_WIN32)
 /* ---- Windows (stub — implement when Windows target is available) ------- */
 #include <windows.h>
 
@@ -28,16 +47,6 @@ void cmol_mmap_close(cmol_mmap_t *m) {
 
 #else
 /* ---- POSIX --------------------------------------------------------------- */
-
-/* MADV_SEQUENTIAL is a Linux/BSD extension not visible under strict C99.
- * _DEFAULT_SOURCE (glibc >= 2.19) or _BSD_SOURCE re-exposes it without
- * pulling in the full GNU namespace.  Define before any system header. */
-#ifndef _DEFAULT_SOURCE
-#  define _DEFAULT_SOURCE
-#endif
-#ifndef _BSD_SOURCE          /* older glibc (< 2.19, e.g. Raspbian Wheezy) */
-#  define _BSD_SOURCE
-#endif
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -76,7 +85,7 @@ void cmol_mmap_close(cmol_mmap_t *m) {
     m->size = 0;
 }
 
-#endif /* _WIN32 */
+#endif /* CMOL_NO_FILES / _WIN32 / POSIX */
 
 /* =========================================================================
  * CPU feature detection

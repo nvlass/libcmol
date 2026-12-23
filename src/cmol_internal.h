@@ -13,7 +13,6 @@
 
 #include <stdint.h>
 #include <stddef.h>
-#include <pthread.h>
 
 #include "../include/cmol.h"
 #include "platform.h"
@@ -221,7 +220,8 @@ typedef struct {
 
 struct cmol_model {
     cmol_hparams_t    hparams;
-    cmol_mmap_t       mmap;          /* memory-mapped GGUF file           */
+    cmol_mmap_t       mmap;          /* the GGUF file, mapped or in memory */
+    int               owns_mmap;     /* 1 = unmap it in cmol_free()       */
     cmol_tensor_t    *tensors;       /* array[n_tensors] in arena         */
     int               n_tensors;
     cmol_tokenizer_t  tokenizer;
@@ -229,12 +229,12 @@ struct cmol_model {
     cmol_config_t     cfg;           /* copy of the config passed in      */
 
     /* Arena — the single malloc backing everything below */
-    uint8_t          *arena_buf;     /* raw buffer (the malloc'd block)   */
+    uint8_t          *arena_buf;     /* malloc'd block; NULL if the caller's */
     cmol_arena_t      arena;
 
     /* Session pool */
     struct cmol_session *session_slots; /* array[cfg.max_sessions]        */
-    pthread_mutex_t      pool_lock;
+    cmol_mutex_t         pool_lock;
     uint32_t             pool_free;  /* bitmask: bit i set = slot i free  */
 };
 

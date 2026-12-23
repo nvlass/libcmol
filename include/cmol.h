@@ -113,7 +113,8 @@ typedef struct {
     int          top_k;          /* 0 = disabled                          */
     int          max_new_tokens; /* -1 = generate until EOS;              */
                                  /* 0 = only read the prompt              */
-    unsigned int seed;           /* 0 = non-deterministic                 */
+    unsigned int seed;           /* 0 = non-deterministic (needs a clock: */
+                                 /* see CMOL_NO_CLOCK in cmol.mk)         */
     float        repeat_penalty; /* > 1.0 penalises recently-seen tokens; */
                                  /* 1.0 = disabled                        */
     int          repeat_last_n;  /* window of recent tokens to penalise;  */
@@ -168,7 +169,28 @@ cmol_model_t *cmol_load(const char          *gguf_path,
                          cmol_err_t          *err);
 
 /*
- * cmol_free — release all resources acquired by cmol_load.
+ * cmol_load_buffer — load a GGUF model that is already in memory, for systems
+ * without files, or a model embedded in the program.
+ *
+ *   gguf       — the whole file, 4-byte aligned.  Used in place, never
+ *                modified; must stay valid until cmol_free.
+ *   work       — memory for everything else, or NULL to malloc it.  Belongs to
+ *                libcmol until cmol_free, which doesn't free it.
+ *   work_size  — bytes at `work`; cmol_arena_estimate_buffer says how many are
+ *                needed.  CMOL_ERR_OOM if there are too few.
+ *
+ * On ARM without an MMU, compile with -mno-unaligned-access: weights inside a
+ * GGUF are often unaligned.
+ */
+cmol_model_t *cmol_load_buffer(const void          *gguf,
+                                size_t               gguf_size,
+                                void                *work,
+                                size_t               work_size,
+                                const cmol_config_t *cfg,
+                                cmol_err_t          *err);
+
+/*
+ * cmol_free — release all resources acquired by cmol_load or cmol_load_buffer.
  * Safe to call with NULL.
  */
 void cmol_free(cmol_model_t *m);
@@ -321,6 +343,10 @@ const char *cmol_version(void);
  * Useful for pre-flight checks on memory-constrained targets.
  */
 size_t cmol_arena_estimate(const char *gguf_path, const cmol_config_t *cfg);
+
+/* The same for a model in memory, as passed to cmol_load_buffer. */
+size_t cmol_arena_estimate_buffer(const void *gguf, size_t gguf_size,
+                                  const cmol_config_t *cfg);
 
 /* =========================================================================
  * ChatML prompt formatting helpers  (SmolLM2 / SmolLM3 style)

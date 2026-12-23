@@ -51,11 +51,26 @@ while ((r = cmol_step(s, &tok)) > 0)          /* at most one model pass per call
 ```sh
 make debug     # debug build with ASAN/UBSAN
 make release   # optimised build + static library (build/libcmol.a)
+make shared    # shared library, for loading from other languages
 make test      # build and run all tests
 make amalgamate # generate single-header cmol_amalgam.h
 ```
 
 The fastest kernel for the CPU is picked automatically. When compiling the single header yourself on 32-bit Raspberry Pi OS, add `-march=native`: the compiler targets the original Pi by default, which leaves out NEON on newer boards.
+
+## Embedding
+
+From another makefile, include `cmol.mk`:
+
+```make
+CMOL_ROOT := third_party/libcmol
+include $(CMOL_ROOT)/cmol.mk
+# compile $(CMOL_SRCS) with $(CMOL_CFLAGS), link with $(CMOL_LIBS)
+```
+
+Files, threads and the clock can each be switched off (`CMOL_FILES=0`, `CMOL_THREADS=0`, `CMOL_CLOCK=0`), or all at once with `CMOL_PLATFORM=none`. With the single header, define `CMOL_NO_FILES`, `CMOL_NO_THREADS` and `CMOL_NO_CLOCK` instead.
+
+`cmol_load_buffer()` loads a model that is already in memory, and can work entirely in memory you supply. [examples/baremetal](examples/baremetal) uses it to run a model on RISC-V with no operating system.
 
 ## Status
 

@@ -127,7 +127,8 @@ typedef struct {
     int          top_k;          /* 0 = disabled                          */
     int          max_new_tokens; /* -1 = generate until EOS;              */
                                  /* 0 = only read the prompt              */
-    unsigned int seed;           /* 0 = non-deterministic                 */
+    unsigned int seed;           /* 0 = non-deterministic (needs a clock: */
+                                 /* see CMOL_NO_CLOCK in cmol.mk)         */
     float        repeat_penalty; /* > 1.0 penalises recently-seen tokens; */
                                  /* 1.0 = disabled                        */
     int          repeat_last_n;  /* window of recent tokens to penalise;  */
@@ -182,7 +183,28 @@ cmol_model_t *cmol_load(const char          *gguf_path,
                          cmol_err_t          *err);
 
 /*
- * cmol_free — release all resources acquired by cmol_load.
+ * cmol_load_buffer — load a GGUF model that is already in memory, for systems
+ * without files, or a model embedded in the program.
+ *
+ *   gguf       — the whole file, 4-byte aligned.  Used in place, never
+ *                modified; must stay valid until cmol_free.
+ *   work       — memory for everything else, or NULL to malloc it.  Belongs to
+ *                libcmol until cmol_free, which doesn't free it.
+ *   work_size  — bytes at `work`; cmol_arena_estimate_buffer says how many are
+ *                needed.  CMOL_ERR_OOM if there are too few.
+ *
+ * On ARM without an MMU, compile with -mno-unaligned-access: weights inside a
+ * GGUF are often unaligned.
+ */
+cmol_model_t *cmol_load_buffer(const void          *gguf,
+                                size_t               gguf_size,
+                                void                *work,
+                                size_t               work_size,
+                                const cmol_config_t *cfg,
+                                cmol_err_t          *err);
+
+/*
+ * cmol_free — release all resources acquired by cmol_load or cmol_load_buffer.
  * Safe to call with NULL.
  */
 void cmol_free(cmol_model_t *m);
@@ -336,6 +358,10 @@ const char *cmol_version(void);
  */
 size_t cmol_arena_estimate(const char *gguf_path, const cmol_config_t *cfg);
 
+/* The same for a model in memory, as passed to cmol_load_buffer. */
+size_t cmol_arena_estimate_buffer(const void *gguf, size_t gguf_size,
+                                  const cmol_config_t *cfg);
+
 /* =========================================================================
  * ChatML prompt formatting helpers  (SmolLM2 / SmolLM3 style)
  *
@@ -410,6 +436,27 @@ int cmol_format_chatml_turn(const char *user, char *buf, size_t buf_cap);
  */
 
 #include <stddef.h>
+#ifndef CMOL_NO_THREADS
+#  include <pthread.h>
+#endif
+
+/* =========================================================================
+ * Mutex  (does nothing with CMOL_NO_THREADS)
+ * ====================================================================== */
+
+#ifndef CMOL_NO_THREADS
+typedef pthread_mutex_t cmol_mutex_t;
+static inline int  cmol_mutex_init(cmol_mutex_t *l)    { return pthread_mutex_init(l, NULL); }
+static inline void cmol_mutex_destroy(cmol_mutex_t *l) { pthread_mutex_destroy(l); }
+static inline void cmol_mutex_lock(cmol_mutex_t *l)    { pthread_mutex_lock(l); }
+static inline void cmol_mutex_unlock(cmol_mutex_t *l)  { pthread_mutex_unlock(l); }
+#else
+typedef char cmol_mutex_t;
+static inline int  cmol_mutex_init(cmol_mutex_t *l)    { *l = 0; return 0; }
+static inline void cmol_mutex_destroy(cmol_mutex_t *l) { (void)l; }
+static inline void cmol_mutex_lock(cmol_mutex_t *l)    { (void)l; }
+static inline void cmol_mutex_unlock(cmol_mutex_t *l)  { (void)l; }
+#endif
 
 /* =========================================================================
  * Memory-mapped file
@@ -474,7 +521,6 @@ cmol_cpu_t cmol_detect_cpu(void);
 
 #include <stdint.h>
 #include <stddef.h>
-#include <pthread.h>
 
 
 /* =========================================================================
@@ -680,7 +726,8 @@ typedef struct {
 
 struct cmol_model {
     cmol_hparams_t    hparams;
-    cmol_mmap_t       mmap;          /* memory-mapped GGUF file           */
+    cmol_mmap_t       mmap;          /* the GGUF file, mapped or in memory */
+    int               owns_mmap;     /* 1 = unmap it in cmol_free()       */
     cmol_tensor_t    *tensors;       /* array[n_tensors] in arena         */
     int               n_tensors;
     cmol_tokenizer_t  tokenizer;
@@ -688,12 +735,12 @@ struct cmol_model {
     cmol_config_t     cfg;           /* copy of the config passed in      */
 
     /* Arena — the single malloc backing everything below */
-    uint8_t          *arena_buf;     /* raw buffer (the malloc'd block)   */
+    uint8_t          *arena_buf;     /* malloc'd block; NULL if the caller's */
     cmol_arena_t      arena;
 
     /* Session pool */
     struct cmol_session *session_slots; /* array[cfg.max_sessions]        */
-    pthread_mutex_t      pool_lock;
+    cmol_mutex_t         pool_lock;
     uint32_t             pool_free;  /* bitmask: bit i set = slot i free  */
 };
 
@@ -799,14 +846,14 @@ cmol_tensor_t *cmol_gguf_find_tensor(cmol_tensor_t *tensors, int n,
 
 /*
  * cmol_gguf_peek — read only the GGUF header and architecture metadata
- * from `path`, without a full parse or mmap.
+ * of an open file, without a full parse.
  *
  * Used by cmol_arena_estimate() to compute memory requirements before
  * committing to a full load.  Returns CMOL_OK on success.
  */
-cmol_err_t cmol_gguf_peek(const char     *path,
-                           cmol_hparams_t *hparams_out,
-                           size_t         *n_tensors_out);
+cmol_err_t cmol_gguf_peek(const cmol_mmap_t *mmap,
+                           cmol_hparams_t    *hparams_out,
+                           size_t            *n_tensors_out);
 
 /*
  * cmol_gguf_check_supported — reject models the forward pass would run
@@ -1114,11 +1161,30 @@ void cmol_apply_repeat_penalty(float *logits, int vocab_size,
  * Included by src/cmol.c (unity build); do not compile standalone.
  */
 
+/* MADV_SEQUENTIAL is a Linux/BSD extension not visible under strict C99.
+ * _DEFAULT_SOURCE (glibc >= 2.19) or _BSD_SOURCE re-exposes it without
+ * pulling in the full GNU namespace.  Define before any system header. */
+#ifndef _DEFAULT_SOURCE
+#  define _DEFAULT_SOURCE
+#endif
+#ifndef _BSD_SOURCE          /* older glibc (< 2.19, e.g. Raspbian Wheezy) */
+#  define _BSD_SOURCE
+#endif
+
 /* =========================================================================
  * Memory-mapped file
  * ====================================================================== */
 
-#ifdef _WIN32
+#if defined(CMOL_NO_FILES)
+
+cmol_err_t cmol_mmap_open(const char *path, cmol_mmap_t *out) {
+    (void)path; (void)out;
+    return CMOL_ERR_UNSUPPORTED;
+}
+
+void cmol_mmap_close(cmol_mmap_t *m) { (void)m; }
+
+#elif defined(_WIN32)
 /* ---- Windows (stub — implement when Windows target is available) ------- */
 #include <windows.h>
 
@@ -1137,16 +1203,6 @@ void cmol_mmap_close(cmol_mmap_t *m) {
 
 #else
 /* ---- POSIX --------------------------------------------------------------- */
-
-/* MADV_SEQUENTIAL is a Linux/BSD extension not visible under strict C99.
- * _DEFAULT_SOURCE (glibc >= 2.19) or _BSD_SOURCE re-exposes it without
- * pulling in the full GNU namespace.  Define before any system header. */
-#ifndef _DEFAULT_SOURCE
-#  define _DEFAULT_SOURCE
-#endif
-#ifndef _BSD_SOURCE          /* older glibc (< 2.19, e.g. Raspbian Wheezy) */
-#  define _BSD_SOURCE
-#endif
 
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -1185,7 +1241,7 @@ void cmol_mmap_close(cmol_mmap_t *m) {
     m->size = 0;
 }
 
-#endif /* _WIN32 */
+#endif /* CMOL_NO_FILES / _WIN32 / POSIX */
 
 /* =========================================================================
  * CPU feature detection
@@ -1935,19 +1991,15 @@ cmol_tensor_t *cmol_gguf_find_tensor(cmol_tensor_t *tensors, int n,
  * cmol_gguf_peek
  * ====================================================================== */
 
-cmol_err_t cmol_gguf_peek(const char     *path,
-                           cmol_hparams_t *hp_out,
-                           size_t         *n_tensors_out) {
-    if (!path || !hp_out || !n_tensors_out) return CMOL_ERR_ARGS;
-
-    cmol_mmap_t mmap;
-    cmol_err_t  err = cmol_mmap_open(path, &mmap);
-    if (err != CMOL_OK) return err;
+cmol_err_t cmol_gguf_peek(const cmol_mmap_t *mmap,
+                           cmol_hparams_t    *hp_out,
+                           size_t            *n_tensors_out) {
+    if (!mmap || !hp_out || !n_tensors_out) return CMOL_ERR_ARGS;
 
     gcur_t c;
-    gcur_init(&c, mmap.data, mmap.size);
+    gcur_init(&c, mmap->data, mmap->size);
 
-    err = CMOL_ERR_INVALID;
+    cmol_err_t err = CMOL_ERR_INVALID;
 
     uint32_t magic   = gcur_u32(&c);
     uint32_t version = gcur_u32(&c);
@@ -2047,7 +2099,6 @@ cmol_err_t cmol_gguf_peek(const char     *path,
     }
 
 done:
-    cmol_mmap_close(&mmap);
     return err;
 }
 
@@ -4507,7 +4558,9 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
 #include <math.h>     /* expf               */
 #include <string.h>   /* memcpy             */
 #include <stdlib.h>   /* qsort              */
-#include <time.h>     /* time()             */
+#ifndef CMOL_NO_CLOCK
+#  include <time.h>   /* time()             */
+#endif
 #include <stdint.h>   /* uint64_t, uintptr_t */
 
 /* =========================================================================
@@ -4546,8 +4599,16 @@ void cmol_rng_seed(uint64_t state[4], unsigned int seed) {
         /* Non-deterministic: XOR time, a counter, and the state pointer. */
         /* 32-bit so the atomic stays lock-free on ARMv6 (no libatomic). */
         static uint32_t g_counter = 0;
+#ifndef CMOL_NO_THREADS
         uint32_t count = __atomic_add_fetch(&g_counter, 1u, __ATOMIC_RELAXED);
+#else
+        uint32_t count = ++g_counter;
+#endif
+#ifndef CMOL_NO_CLOCK
         x  = (uint64_t)time(NULL);
+#else
+        x  = 0;
+#endif
         x ^= count * 6364136223846793005ULL;
         x ^= (uint64_t)(uintptr_t)state;
         if (!x) x = 0xDEADBEEFCAFEBABEULL;
@@ -4858,171 +4919,90 @@ static size_t cmol__arena_size(const cmol_hparams_t *hp,
 }
 
 /* =========================================================================
- * cmol_arena_estimate  (public utility)
+ * Loading
+ *
+ * The model struct sits at the start of one block of memory, the arena right
+ * after it.  The block is malloc'd, or supplied by the caller.
  * ====================================================================== */
 
-size_t cmol_arena_estimate(const char *gguf_path, const cmol_config_t *cfg) {
-    static const cmol_config_t def = CMOL_DEFAULT_CONFIG;
-    if (!gguf_path) return 0;
-    if (!cfg) cfg = &def;
+#define WORK_ALIGN 16u
 
-    cmol_hparams_t hp;
-    size_t         n_tensors;
-    if (cmol_gguf_peek(gguf_path, &hp, &n_tensors) != CMOL_OK) return 0;
-
-    cmol_config_t c = *cfg;
-    if (c.max_ctx <= 0 || c.max_ctx > hp.model_max_ctx) c.max_ctx = hp.model_max_ctx;
-    if (c.max_sessions <= 0) c.max_sessions = 4;
-    if (c.max_sessions > CMOL_MAX_SESSIONS) c.max_sessions = CMOL_MAX_SESSIONS;
-
-    /* Add sizeof(model) to the estimate since the caller may use it as a
-     * total-budget check against available RAM. */
-    return sizeof(struct cmol_model)
-         + cmol__arena_size(&hp, &c, n_tensors);
+static size_t model_hdr_size(void) {
+    return (sizeof(struct cmol_model) + WORK_ALIGN - 1u) & ~(size_t)(WORK_ALIGN - 1u);
 }
 
-/* =========================================================================
- * cmol_load
- * ====================================================================== */
-
-cmol_model_t *cmol_load(const char          *gguf_path,
-                         const cmol_config_t *cfg,
-                         cmol_err_t          *err) {
+/* Read the header, fill in config defaults and compute the block size. */
+static cmol_err_t plan_load(const cmol_mmap_t *file, const cmol_config_t *cfg,
+                            cmol_config_t *c, size_t *work_size) {
     static const cmol_config_t def = CMOL_DEFAULT_CONFIG;
+    cmol_hparams_t hp;
+    size_t         n_tensors;
+    cmol_err_t     rc = cmol_gguf_peek(file, &hp, &n_tensors);
+    if (rc != CMOL_OK) return rc;
+
+    *c = cfg ? *cfg : def;
+    if (c->max_ctx <= 0 || c->max_ctx > hp.model_max_ctx)
+        c->max_ctx = hp.model_max_ctx;
+    if (c->max_sessions <= 0)                c->max_sessions  = 4;
+    if (c->max_sessions > CMOL_MAX_SESSIONS) c->max_sessions  = CMOL_MAX_SESSIONS;
+    if (c->prefill_chunk <= 0)               c->prefill_chunk = 512;
+
+    *work_size = model_hdr_size() + cmol__arena_size(&hp, c, n_tensors);
+    return CMOL_OK;
+}
+
+static cmol_err_t init_sessions(cmol_model_t *m) {
+    const cmol_hparams_t *hp  = &m->hparams;
+    int                   ctx = m->cfg.max_ctx;
+    size_t kv_floats = (size_t)hp->n_layers * (size_t)ctx
+                     * (size_t)(hp->n_kv_heads * hp->d_head);
+    size_t scratch_floats = cmol_scratch_floats(hp, ctx);
+    int    i;
+
+    m->session_slots = (struct cmol_session *)cmol_arena_alloc_n(
+            &m->arena, (size_t)m->cfg.max_sessions, sizeof(struct cmol_session));
+    if (!m->session_slots) return CMOL_ERR_OOM;
+
+    for (i = 0; i < m->cfg.max_sessions; i++) {
+        struct cmol_session *s = &m->session_slots[i];
+        s->model     = m;
+        s->slot      = i;
+        s->kvcache.k = (float *)cmol_arena_alloc_n(&m->arena, kv_floats, sizeof(float));
+        s->kvcache.v = (float *)cmol_arena_alloc_n(&m->arena, kv_floats, sizeof(float));
+        s->scratch   = (float *)cmol_arena_alloc_n(&m->arena, scratch_floats, sizeof(float));
+        s->token_buf = (int32_t *)cmol_arena_alloc_n(&m->arena, (size_t)ctx, sizeof(int32_t));
+        if (!s->kvcache.k || !s->kvcache.v || !s->scratch || !s->token_buf)
+            return CMOL_ERR_OOM;
+        s->kvcache.max_tokens = ctx;
+        s->scratch_size       = scratch_floats * sizeof(float);
+        s->token_buf_cap      = ctx;
+    }
+    m->pool_free = m->cfg.max_sessions == 32
+                 ? 0xFFFFFFFFu
+                 : (1u << m->cfg.max_sessions) - 1u;
+    return CMOL_OK;
+}
+
+/* `work` is WORK_ALIGN-aligned and at least plan_load()'s size. */
+static cmol_err_t init_model(cmol_model_t *m, uint8_t *work, size_t work_size,
+                             const cmol_mmap_t *file, const cmol_config_t *c) {
     cmol_err_t rc;
 
-    if (!gguf_path) { if (err) *err = CMOL_ERR_ARGS; return NULL; }
-    if (!cfg) cfg = &def;
+    memset(work, 0, work_size);
+    m->mmap = *file;
+    m->cfg  = *c;
+    cmol_arena_init(&m->arena, work + model_hdr_size(), work_size - model_hdr_size());
 
-    /* ── 1. Peek: get hparams + tensor count without full parse ─────────── */
-    cmol_hparams_t hp;
-    size_t         n_tensors_peek;
-    rc = cmol_gguf_peek(gguf_path, &hp, &n_tensors_peek);
-    if (rc != CMOL_OK) { if (err) *err = rc; return NULL; }
-
-    /* ── 2. Resolve / clamp config ───────────────────────────────────────── */
-    cmol_config_t c = *cfg;
-    if (c.max_ctx <= 0 || c.max_ctx > hp.model_max_ctx)
-        c.max_ctx = hp.model_max_ctx;
-    if (c.max_sessions <= 0)             c.max_sessions  = 4;
-    if (c.max_sessions > CMOL_MAX_SESSIONS) c.max_sessions = CMOL_MAX_SESSIONS;
-    if (c.prefill_chunk <= 0)            c.prefill_chunk = 512;
-
-    /* ── 3. Compute allocation sizes ─────────────────────────────────────── */
-    /* The model struct is placed at buf[0]; the arena starts immediately after
-     * (aligned to 16 bytes). */
-    size_t model_hdr  = (sizeof(struct cmol_model) + 15u) & ~15u;
-    size_t arena_need = cmol__arena_size(&hp, &c, n_tensors_peek);
-    size_t total_buf  = model_hdr + arena_need;
-
-    /* ── 4. Single malloc ────────────────────────────────────────────────── */
-    uint8_t *buf = (uint8_t *)malloc(total_buf);
-    if (!buf) { if (err) *err = CMOL_ERR_OOM; return NULL; }
-    memset(buf, 0, total_buf);
-
-    /* ── 5. Model struct at buf[0]; arena starts after it ───────────────── */
-    cmol_model_t *m = (cmol_model_t *)(void *)buf;
-    m->arena_buf = buf;
-    cmol_arena_init(&m->arena, buf + model_hdr, arena_need);
-    m->cfg = c;
-
-    /* ── 6. mmap the GGUF file ───────────────────────────────────────────── */
-    rc = cmol_mmap_open(gguf_path, &m->mmap);
-    if (rc != CMOL_OK) {
-        free(buf);
-        if (err) *err = rc;
-        return NULL;
-    }
-
-    /* ── 7. Full GGUF parse ─────────────────────────────────────────────── */
-    rc = cmol_gguf_parse(&m->mmap, &m->arena,
-                          &m->hparams, &m->tensors, &m->n_tensors,
-                          &m->tokenizer);
+    rc = cmol_gguf_parse(&m->mmap, &m->arena, &m->hparams, &m->tensors,
+                         &m->n_tensors, &m->tokenizer);
     if (rc == CMOL_OK)
         rc = cmol_gguf_check_supported(&m->hparams, m->tensors, m->n_tensors);
-    if (rc != CMOL_OK) {
-        cmol_mmap_close(&m->mmap);
-        free(buf);
-        if (err) *err = rc;
-        return NULL;
-    }
+    if (rc == CMOL_OK) rc = cmol_tokenizer_build(&m->tokenizer, &m->arena);
+    if (rc == CMOL_OK) rc = init_sessions(m);
+    if (rc != CMOL_OK) return rc;
 
-    /* ── 8. Build tokenizer runtime lookup tables ────────────────────────── */
-    rc = cmol_tokenizer_build(&m->tokenizer, &m->arena);
-    if (rc != CMOL_OK) {
-        cmol_mmap_close(&m->mmap);
-        free(buf);
-        if (err) *err = rc;
-        return NULL;
-    }
-
-    /* ── 9. SIMD kernel selection ────────────────────────────────────────── */
     m->kernels = cmol_kernels_select();
-
-    /* ── 10. Allocate session pool ───────────────────────────────────────── */
-    m->session_slots = (struct cmol_session *)cmol_arena_alloc_n(
-            &m->arena, (size_t)c.max_sessions, sizeof(struct cmol_session));
-    if (!m->session_slots) {
-        cmol_mmap_close(&m->mmap);
-        free(buf);
-        if (err) *err = CMOL_ERR_OOM;
-        return NULL;
-    }
-
-    {
-        const cmol_hparams_t *fhp = &m->hparams;
-        int kv    = fhp->n_kv_heads * fhp->d_head;
-        int ctx   = c.max_ctx;
-        int nl    = fhp->n_layers;
-        int i;
-
-        size_t kv_floats = (size_t)nl * (size_t)ctx * (size_t)kv;
-        size_t scratch_floats = cmol_scratch_floats(fhp, ctx);
-
-        for (i = 0; i < c.max_sessions; i++) {
-            struct cmol_session *s = &m->session_slots[i];
-            s->model = m;
-            s->slot  = i;
-
-            /* K cache */
-            s->kvcache.k = (float *)cmol_arena_alloc_n(
-                    &m->arena, kv_floats, sizeof(float));
-            /* V cache */
-            s->kvcache.v = (float *)cmol_arena_alloc_n(
-                    &m->arena, kv_floats, sizeof(float));
-            /* Scratch */
-            s->scratch = (float *)cmol_arena_alloc_n(
-                    &m->arena, scratch_floats, sizeof(float));
-            /* Prompt token buffer */
-            s->token_buf = (int32_t *)cmol_arena_alloc_n(
-                    &m->arena, (size_t)ctx, sizeof(int32_t));
-
-            if (!s->kvcache.k || !s->kvcache.v || !s->scratch || !s->token_buf) {
-                cmol_mmap_close(&m->mmap);
-                free(buf);
-                if (err) *err = CMOL_ERR_OOM;
-                return NULL;
-            }
-
-            s->kvcache.n_tokens  = 0;
-            s->kvcache.max_tokens = ctx;
-            s->scratch_size      = scratch_floats * sizeof(float);
-            s->token_buf_cap     = ctx;
-        }
-    }
-
-    /* ── 11. Pool bitmask: all slots free ────────────────────────────────── */
-    m->pool_free = (c.max_sessions == 32)
-                 ? 0xFFFFFFFFu
-                 : (1u << c.max_sessions) - 1u;
-
-    /* ── 12. Mutex ───────────────────────────────────────────────────────── */
-    if (pthread_mutex_init(&m->pool_lock, NULL) != 0) {
-        cmol_mmap_close(&m->mmap);
-        free(buf);
-        if (err) *err = CMOL_ERR_OOM;
-        return NULL;
-    }
+    if (cmol_mutex_init(&m->pool_lock) != 0) return CMOL_ERR_OOM;
 
     CMOL_LOGI(m,
         "cmol_load: arch=%s layers=%d heads=%d/%d d=%d ffn=%d "
@@ -5030,23 +5010,104 @@ cmol_model_t *cmol_load(const char          *gguf_path,
         m->hparams.arch, m->hparams.n_layers,
         m->hparams.n_heads, m->hparams.n_kv_heads,
         m->hparams.d_model, m->hparams.d_ffn,
-        m->hparams.vocab_size, c.max_ctx, c.max_sessions,
+        m->hparams.vocab_size, c->max_ctx, c->max_sessions,
         m->kernels.name);
+    return CMOL_OK;
+}
 
-    if (err) *err = CMOL_OK;
+static cmol_model_t *load(const cmol_mmap_t *file, void *work, size_t work_size,
+                          const cmol_config_t *cfg, cmol_err_t *err) {
+    cmol_config_t c;
+    size_t        need;
+    uint8_t      *owned = NULL;
+    cmol_model_t *m;
+
+    *err = plan_load(file, cfg, &c, &need);
+    if (*err != CMOL_OK) return NULL;
+
+    if (work) {
+        size_t skip = (size_t)(0u - (uintptr_t)work) & (WORK_ALIGN - 1u);
+        if (work_size < skip || work_size - skip < need) {
+            *err = CMOL_ERR_OOM;
+            return NULL;
+        }
+        work = (uint8_t *)work + skip;
+    } else {
+        work = owned = (uint8_t *)malloc(need);
+        if (!owned) { *err = CMOL_ERR_OOM; return NULL; }
+    }
+
+    m    = (cmol_model_t *)work;
+    *err = init_model(m, (uint8_t *)work, need, file, &c);
+    if (*err != CMOL_OK) { free(owned); return NULL; }
+    m->arena_buf = owned;
     return m;
 }
 
-/* =========================================================================
- * cmol_free
- * ====================================================================== */
+cmol_model_t *cmol_load(const char          *gguf_path,
+                         const cmol_config_t *cfg,
+                         cmol_err_t          *err) {
+    cmol_mmap_t   file;
+    cmol_err_t    rc = CMOL_ERR_ARGS;
+    cmol_model_t *m  = NULL;
+
+    if (gguf_path) rc = cmol_mmap_open(gguf_path, &file);
+    if (rc == CMOL_OK) {
+        m = load(&file, NULL, 0, cfg, &rc);
+        if (m) m->owns_mmap = 1;
+        else   cmol_mmap_close(&file);
+    }
+    if (err) *err = rc;
+    return m;
+}
+
+/* Tensor data is read in place as float32, so the file must be aligned. */
+static cmol_err_t wrap_buffer(const void *gguf, size_t gguf_size, cmol_mmap_t *file) {
+    if (!gguf || ((uintptr_t)gguf & 3u)) return CMOL_ERR_ARGS;
+    file->data = (void *)(uintptr_t)gguf; /* never written to */
+    file->size = gguf_size;
+    return CMOL_OK;
+}
+
+cmol_model_t *cmol_load_buffer(const void *gguf, size_t gguf_size,
+                                void *work, size_t work_size,
+                                const cmol_config_t *cfg, cmol_err_t *err) {
+    cmol_mmap_t   file;
+    cmol_model_t *m  = NULL;
+    cmol_err_t    rc = wrap_buffer(gguf, gguf_size, &file);
+
+    if (rc == CMOL_OK) m = load(&file, work, work_size, cfg, &rc);
+    if (err) *err = rc;
+    return m;
+}
+
+static size_t estimate(const cmol_mmap_t *file, const cmol_config_t *cfg) {
+    cmol_config_t c;
+    size_t        need;
+    if (plan_load(file, cfg, &c, &need) != CMOL_OK) return 0;
+    return need + WORK_ALIGN; /* room to align a caller-supplied block */
+}
+
+size_t cmol_arena_estimate(const char *gguf_path, const cmol_config_t *cfg) {
+    cmol_mmap_t file;
+    size_t      n;
+    if (!gguf_path || cmol_mmap_open(gguf_path, &file) != CMOL_OK) return 0;
+    n = estimate(&file, cfg);
+    cmol_mmap_close(&file);
+    return n;
+}
+
+size_t cmol_arena_estimate_buffer(const void *gguf, size_t gguf_size,
+                                  const cmol_config_t *cfg) {
+    cmol_mmap_t file;
+    return wrap_buffer(gguf, gguf_size, &file) == CMOL_OK ? estimate(&file, cfg) : 0;
+}
 
 void cmol_free(cmol_model_t *m) {
     if (!m) return;
-    pthread_mutex_destroy(&m->pool_lock);
-    cmol_mmap_close(&m->mmap);
-    free(m->arena_buf);
-    /* m itself lives inside arena_buf, freed above */
+    cmol_mutex_destroy(&m->pool_lock);
+    if (m->owns_mmap) cmol_mmap_close(&m->mmap);
+    free(m->arena_buf); /* m itself lives in there */
 }
 
 /* =========================================================================
@@ -5055,14 +5116,15 @@ void cmol_free(cmol_model_t *m) {
 
 cmol_session_t *cmol_session_acquire(cmol_model_t *m) {
     if (!m) return NULL;
-    pthread_mutex_lock(&m->pool_lock);
+    cmol_mutex_lock(&m->pool_lock);
     if (!m->pool_free) {
-        pthread_mutex_unlock(&m->pool_lock);
+        cmol_mutex_unlock(&m->pool_lock);
         return NULL;
     }
-    int slot = __builtin_ctz(m->pool_free);
+    int slot = 0;
+    while (!(m->pool_free >> slot & 1u)) slot++;
     m->pool_free &= ~(1u << slot);
-    pthread_mutex_unlock(&m->pool_lock);
+    cmol_mutex_unlock(&m->pool_lock);
 
     cmol_session_t *s = &m->session_slots[slot];
     cmol_session_reset(s); /* slot may hold a previous owner's conversation */
@@ -5072,9 +5134,9 @@ cmol_session_t *cmol_session_acquire(cmol_model_t *m) {
 void cmol_session_release(cmol_session_t *s) {
     if (!s) return;
     cmol_model_t *m = s->model;
-    pthread_mutex_lock(&m->pool_lock);
+    cmol_mutex_lock(&m->pool_lock);
     m->pool_free |= (1u << s->slot);
-    pthread_mutex_unlock(&m->pool_lock);
+    cmol_mutex_unlock(&m->pool_lock);
 }
 
 void cmol_session_reset(cmol_session_t *s) {

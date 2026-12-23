@@ -1,6 +1,10 @@
 CC      = cc
 AR      = ar
-CFLAGS  = -std=c99 -Wall -Wextra -Wpedantic -I include -I src
+CMOL_ROOT := .
+include cmol.mk
+
+CFLAGS  = -std=c99 -Wall -Wextra -Wpedantic $(CMOL_CFLAGS) -I src
+LDFLAGS += $(CMOL_LIBS)
 DFLAGS  = -g -O0 -DCMOL_DEBUG -fsanitize=address,undefined
 # Tests keep the sanitizers but need -O2: live generation takes >10 min at -O0.
 TFLAGS  = -g -O2 -DCMOL_DEBUG -fsanitize=address,undefined
@@ -11,13 +15,15 @@ RFLAGS  = -O3 -DNDEBUG
 # emits the right ISA per function rather than assuming it globally.
 RFLAGS += -march=native
 
-# Pthreads — Linux needs -lpthread; macOS has it in libc.
-UNAME   := $(shell uname -s)
-ifeq ($(UNAME), Linux)
-    LDFLAGS += -lpthread -lm
+ifeq ($(shell uname -s),Darwin)
+    SHARED_LIB  = $(BUILD)/libcmol.dylib
+    SHARED_FLAG = -dynamiclib -install_name @rpath/libcmol.dylib
+else
+    SHARED_LIB  = $(BUILD)/libcmol.so
+    SHARED_FLAG = -shared
 endif
 
-LIB_SRC     = src/cmol.c
+LIB_SRC     = $(CMOL_SRCS)
 BUILD       = build
 BUILD_TESTS = $(BUILD)/tests
 BUILD_EX    = $(BUILD)/examples
@@ -28,14 +34,14 @@ TESTS       = $(patsubst tests/%.c,$(BUILD_TESTS)/%,$(TEST_SRCS))
 EXAMPLE_SRCS = $(wildcard examples/*.c)
 EXAMPLES     = $(patsubst examples/%.c,$(BUILD_EX)/%,$(EXAMPLE_SRCS))
 
-.PHONY: all debug release test model-tests examples amalgamate compdb clean
+.PHONY: all debug release shared test model-tests examples amalgamate compdb clean
 
 all: debug
 
 # ── debug (ASAN + UBSAN, no optimisation) ────────────────────────────────
 debug: $(BUILD)/cmol_d.o
 
-UNITY_DEPS = $(wildcard src/*.c src/*.h include/*.h)
+UNITY_DEPS = $(CMOL_DEPS)
 
 $(BUILD)/cmol_d.o: $(LIB_SRC) $(UNITY_DEPS) | $(BUILD)
 	$(CC) $(CFLAGS) $(DFLAGS) -c $< -o $@
@@ -52,6 +58,12 @@ $(BUILD)/cmol.o: $(LIB_SRC) $(UNITY_DEPS) | $(BUILD)
 $(BUILD)/libcmol.a: $(BUILD)/cmol.o
 	$(AR) rcs $@ $<
 	@echo "  AR  $@"
+
+# ── shared library, for loading from other languages ─────────────────────
+shared: $(SHARED_LIB)
+
+$(SHARED_LIB): $(LIB_SRC) $(UNITY_DEPS) | $(BUILD)
+	$(CC) $(CFLAGS) $(RFLAGS) -fPIC $(SHARED_FLAG) $< -o $@ $(LDFLAGS)
 
 # ── tests ─────────────────────────────────────────────────────────────────
 test: $(BUILD)/cmol_t.o | $(BUILD_TESTS)
