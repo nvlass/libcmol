@@ -34,6 +34,18 @@ int main(void) {
 }
 ```
 
+No callbacks, or something else to do between tokens (a game loop, a scheduler, bindings from another language)? Take one step at a time:
+
+```c
+int32_t tok;
+int r;
+cmol_begin(s, line, &p);
+while ((r = cmol_step(s, &tok)) > 0)          /* at most one model pass per call */
+    if (r == CMOL_STEP_TOKEN) fputs(cmol_decode_token(m, tok), stdout);
+```
+
+`cmol_session_pos()` and `cmol_session_rewind()` go back to an earlier point, so a long system prompt is only read once.
+
 ## Building
 
 ```sh

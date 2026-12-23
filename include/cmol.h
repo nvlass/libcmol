@@ -111,7 +111,8 @@ typedef struct {
     float        temperature;    /* 0.0 = greedy                          */
     float        top_p;          /* nucleus cutoff; 1.0 = disabled        */
     int          top_k;          /* 0 = disabled                          */
-    int          max_new_tokens; /* -1 = generate until EOS               */
+    int          max_new_tokens; /* -1 = generate until EOS;              */
+                                 /* 0 = only read the prompt              */
     unsigned int seed;           /* 0 = non-deterministic                 */
     float        repeat_penalty; /* > 1.0 penalises recently-seen tokens; */
                                  /* 1.0 = disabled                        */
@@ -200,6 +201,28 @@ void cmol_session_release(cmol_session_t *s);
  */
 void cmol_session_reset(cmol_session_t *s);
 
+/*
+ * cmol_session_pos / cmol_session_rewind — return to an earlier point of the
+ * conversation without reading everything before it again.
+ *
+ * cmol_session_pos returns the number of tokens read so far.  Passing that
+ * value to cmol_session_rewind later forgets everything read after it, and
+ * ends any generation in progress.  Rewinding is instant.
+ *
+ * For example, read a character description once and reuse it:
+ *
+ *   params.max_new_tokens = 0;
+ *   cmol_generate(s, description, &params, NULL, NULL);
+ *   int start = cmol_session_pos(s);
+ *   ...
+ *   cmol_session_rewind(s, start);
+ *
+ * cmol_session_rewind returns CMOL_ERR_ARGS if `pos` is negative or beyond
+ * the current position.
+ */
+int        cmol_session_pos(const cmol_session_t *s);
+cmol_err_t cmol_session_rewind(cmol_session_t *s, int pos);
+
 /* =========================================================================
  * Inference
  * ====================================================================== */
@@ -216,12 +239,44 @@ void cmol_session_reset(cmol_session_t *s);
  * Returns CMOL_OK on success (including early abort via callback).
  * The prompt tokens are appended to the session's KV cache; call
  * cmol_session_reset() to start a new conversation.
+ * Returns CMOL_ERR_CTX_FULL if the prompt doesn't fit in the space left.
  */
 cmol_err_t cmol_generate(cmol_session_t          *s,
                           const char              *prompt,
                           const cmol_gen_params_t *params,
                           cmol_token_cb_t          on_token,
                           void                    *userdata);
+
+/*
+ * cmol_begin / cmol_step — the same as cmol_generate, one step at a time and
+ * without a callback.  For game loops, schedulers and language bindings.
+ *
+ * cmol_begin prepares the prompt and copies `params`; it does no inference.
+ * Each cmol_step then does at most one forward pass and returns:
+ *
+ *   CMOL_STEP_PROMPT — read one prompt token; nothing generated yet
+ *   CMOL_STEP_TOKEN  — *token is the next token of the reply
+ *   CMOL_STEP_DONE   — finished.  *token is the end-of-sequence token, or -1
+ *                      if max_new_tokens or the context limit was reached
+ *   negative         — a cmol_err_t
+ *
+ * *token is -1 when there is none.  Turn it into text with cmol_decode_token.
+ * You may stop calling cmol_step at any time.  The next cmol_begin continues
+ * the conversation; after a reply that was cut short, an empty prompt
+ * continues that reply.
+ *
+ *   cmol_begin(s, prompt, &params);
+ *   while ((r = cmol_step(s, &tok)) > 0)
+ *       if (r == CMOL_STEP_TOKEN) fputs(cmol_decode_token(m, tok), stdout);
+ */
+#define CMOL_STEP_DONE   0
+#define CMOL_STEP_TOKEN  1
+#define CMOL_STEP_PROMPT 2
+
+cmol_err_t cmol_begin(cmol_session_t          *s,
+                       const char              *prompt,
+                       const cmol_gen_params_t *params);
+int        cmol_step(cmol_session_t *s, int32_t *token);
 
 /* =========================================================================
  * Tokenizer

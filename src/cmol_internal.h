@@ -238,12 +238,31 @@ struct cmol_model {
  * Session handle  (opaque struct cmol_session in public API)
  * ====================================================================== */
 
+#define CMOL_REPEAT_BUF 128
+
+/* Progress of one cmol_begin() / cmol_step() run. */
+typedef struct {
+    cmol_gen_params_t params;
+    int      active;
+    int      n_prompt;      /* prompt tokens in token_buf                   */
+    int      i_prompt;      /* next one to read                             */
+    int      n_left;        /* tokens still allowed; < 0 = no limit         */
+    int32_t  pending;       /* returned to the caller but not yet in the KV
+                               cache; -1 = none.  Outlives the run.         */
+    uint64_t rng[4];
+    int32_t  repeat_buf[CMOL_REPEAT_BUF]; /* ring buffer of recent tokens   */
+    int      repeat_n;      /* window size                                  */
+    int      repeat_head;   /* next write position (wraps)                  */
+    int      repeat_fill;   /* valid entries                                */
+} cmol_gen_t;
+
 struct cmol_session {
     cmol_model_t   *model;
     cmol_kvcache_t  kvcache;
     float          *scratch;       /* activation scratch for one chunk    */
     size_t          scratch_size;  /* bytes allocated                     */
-    int32_t        *token_buf;     /* temp token array for cmol_generate  */
+    cmol_gen_t      gen;
+    int32_t        *token_buf;     /* prompt tokens being read            */
     int             token_buf_cap; /* capacity in tokens (= cfg.max_ctx)  */
     int             slot;          /* index in model->session_slots       */
 };

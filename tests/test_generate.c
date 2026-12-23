@@ -100,6 +100,16 @@ static void test_generate_null_args(void) {
     CHECK(rc == CMOL_ERR_ARGS, "NULL prompt → CMOL_ERR_ARGS");
 }
 
+static void test_step_null_args(void) {
+    printf("\n[step API null args]\n");
+    int32_t tok = 5;
+    CHECK(cmol_begin(NULL, "hi", NULL) == CMOL_ERR_ARGS, "begin: NULL session");
+    CHECK(cmol_step(NULL, &tok) == CMOL_ERR_ARGS,        "step: NULL session");
+    CHECK(tok == -1,                                     "step: token cleared on error");
+    CHECK(cmol_session_pos(NULL) < 0,                    "pos: NULL session");
+    CHECK(cmol_session_rewind(NULL, 0) == CMOL_ERR_ARGS, "rewind: NULL session");
+}
+
 static void test_arena_estimate_null(void) {
     printf("\n[cmol_arena_estimate guards]\n");
     size_t n = cmol_arena_estimate(NULL, NULL);
@@ -429,6 +439,165 @@ static void live_test_repeat_window(cmol_model_t *m) {
           "windows of 1 and 128 give different output");
 }
 
+/* Run begin/step to the end; returns the number of tokens, or an error. */
+static int run_steps(cmol_session_t *s, const char *prompt,
+                     const cmol_gen_params_t *p, int32_t *out, int cap) {
+    int32_t tok;
+    int     n = 0, r = cmol_begin(s, prompt, p);
+    if (r != CMOL_OK) return r;
+    while ((r = cmol_step(s, &tok)) > 0)
+        if (r == CMOL_STEP_TOKEN && n < cap) out[n++] = tok;
+    return r < 0 ? r : n;
+}
+
+static void live_test_step(cmol_model_t *m) {
+    printf("\n[Live: begin/step]\n");
+    cmol_session_t *s = m ? cmol_session_acquire(m) : NULL;
+    if (!s) { printf("  SKIP  (no model)\n"); return; }
+
+    cmol_gen_params_t p = CMOL_DEFAULT_PARAMS;
+    p.max_new_tokens = 12;
+    p.seed           = 42;
+
+    collect_ctx_t ctx; memset(&ctx, 0, sizeof ctx);
+    cmol_generate(s, "Once upon a time", &p, collect_cb, &ctx);
+
+    char    buf[1024] = {0};
+    int32_t tok, ids[16];
+    int     n_ids = cmol_encode(m, "Once upon a time", ids, 16);
+    int     n_prompt = 0, n_tok = 0, one_each = 1, r, before;
+
+    cmol_session_reset(s);
+    CHECK(cmol_step(s, &tok) == CMOL_STEP_DONE && tok == -1, "step without begin: done");
+    cmol_begin(s, "Once upon a time", &p);
+    CHECK(cmol_session_pos(s) == 0, "begin does no inference");
+    for (;;) {
+        before = cmol_session_pos(s);
+        r = cmol_step(s, &tok);
+        if (r <= 0) break;
+        if (cmol_session_pos(s) != before + 1) one_each = 0;
+        if (r == CMOL_STEP_PROMPT) n_prompt++;
+        else { n_tok++; strcat(buf, cmol_decode_token(m, tok)); }
+    }
+    CHECK(r == CMOL_STEP_DONE,         "finishes without error");
+    CHECK(strcmp(buf, ctx.buf) == 0,   "same sampled text as cmol_generate");
+    CHECK(n_prompt == n_ids - 1,       "one PROMPT step per prompt token but the last");
+    CHECK(n_tok == ctx.n_tokens,       "same number of tokens");
+    CHECK(one_each,                    "each step reads exactly one token");
+    CHECK(cmol_step(s, &tok) == CMOL_STEP_DONE && tok == -1, "stays done");
+    cmol_session_release(s);
+}
+
+static void live_test_interleave(cmol_model_t *m) {
+    printf("\n[Live: two sessions taking turns]\n");
+    if (!m) { printf("  SKIP  (no model)\n"); return; }
+
+    static const char *prompts[2] = { "Once upon a time", "The weather today is" };
+    cmol_gen_params_t p = CMOL_DEFAULT_PARAMS;
+    cmol_session_t   *s[2];
+    int32_t alone[2][8], mixed[2][8], tok;
+    int     n[2] = { 0, 0 }, busy[2] = { 1, 1 }, i, r;
+    p.max_new_tokens = 8;
+    p.seed           = 11;
+
+    for (i = 0; i < 2; i++) {
+        s[i] = cmol_session_acquire(m);
+        if (!s[i]) { FAIL("acquire session"); return; }
+        memset(alone[i], 0, sizeof alone[i]);
+        memset(mixed[i], 0, sizeof mixed[i]);
+        run_steps(s[i], prompts[i], &p, alone[i], 8);
+        cmol_session_reset(s[i]);
+        cmol_begin(s[i], prompts[i], &p);
+    }
+    while (busy[0] || busy[1])
+        for (i = 0; i < 2; i++) {
+            if (!busy[i]) continue;
+            r = cmol_step(s[i], &tok);
+            if (r == CMOL_STEP_TOKEN) mixed[i][n[i]++] = tok;
+            if (r <= 0) busy[i] = 0;
+        }
+    CHECK(!memcmp(alone, mixed, sizeof alone), "same replies as one after the other");
+    for (i = 0; i < 2; i++) cmol_session_release(s[i]);
+}
+
+static void live_test_continue(cmol_model_t *m) {
+    printf("\n[Live: continuing a reply that was cut short]\n");
+    cmol_session_t *s = m ? cmol_session_acquire(m) : NULL;
+    if (!s) { printf("  SKIP  (no model)\n"); return; }
+
+    cmol_gen_params_t p = CMOL_DEFAULT_PARAMS;
+    int32_t whole[16], parts[16];
+    int     a, b;
+    p.temperature    = 0.0f;
+    p.repeat_penalty = 1.0f;
+    p.max_new_tokens = 12;
+    CHECK(run_steps(s, "Once upon a time", &p, whole, 16) == 12, "12 tokens in one go");
+
+    cmol_session_reset(s);
+    p.max_new_tokens = 5;
+    a = run_steps(s, "Once upon a time", &p, parts, 16);
+    p.max_new_tokens = 7;
+    b = run_steps(s, "", &p, parts + 5, 11);
+    CHECK(a == 5 && b == 7 && !memcmp(whole, parts, 12 * sizeof whole[0]),
+          "5 + 7 tokens match: no token lost in between");
+
+    cmol_session_reset(s);
+    CHECK(run_steps(s, "", &p, parts, 16) == 0, "empty prompt after reset: nothing to do");
+    cmol_session_release(s);
+}
+
+static void live_test_rewind(cmol_model_t *m) {
+    printf("\n[Live: rewind]\n");
+    cmol_session_t *s = m ? cmol_session_acquire(m) : NULL;
+    if (!s) { printf("  SKIP  (no model)\n"); return; }
+
+    cmol_gen_params_t p = CMOL_DEFAULT_PARAMS;
+    int32_t a[8], b[8], tok;
+    int     start, na, nb, i;
+    p.temperature    = 0.0f;
+    p.max_new_tokens = 0;
+    CHECK(run_steps(s, "The miller is grumpy.", &p, a, 8) == 0, "max_new_tokens = 0 generates nothing");
+    start = cmol_session_pos(s);
+    CHECK(start > 0, "but reads the prompt");
+
+    p.max_new_tokens = 8;
+    na = run_steps(s, " He said", &p, a, 8);
+    CHECK(cmol_session_rewind(s, start) == CMOL_OK && cmol_session_pos(s) == start, "rewind");
+    run_steps(s, " Meanwhile, the king of France", &p, b, 8);
+    cmol_session_rewind(s, start);
+    nb = run_steps(s, " He said", &p, b, 8);
+    CHECK(na > 0 && na == nb && !memcmp(a, b, (size_t)na * sizeof a[0]),
+          "same reply after rewinding past another one");
+
+    cmol_session_rewind(s, start);
+    cmol_begin(s, " He said", &p);
+    for (i = 0; i < 4; i++) cmol_step(s, &tok);
+    cmol_session_rewind(s, start);
+    CHECK(cmol_step(s, &tok) == CMOL_STEP_DONE, "rewind ends generation in progress");
+    CHECK(cmol_session_rewind(s, start + 1) == CMOL_ERR_ARGS, "can't rewind forwards");
+    CHECK(cmol_session_rewind(s, -1) == CMOL_ERR_ARGS,        "negative position rejected");
+    cmol_session_release(s);
+}
+
+static void live_test_ctx_full(cmol_model_t *m) {
+    printf("\n[Live: prompt larger than the space left]\n");
+    cmol_session_t *s = m ? cmol_session_acquire(m) : NULL;
+    if (!s) { printf("  SKIP  (no model)\n"); return; }
+
+    static char longp[2048];
+    cmol_gen_params_t p = CMOL_DEFAULT_PARAMS;
+    int32_t tok;
+    int     i, pos;
+    p.max_new_tokens = 0;
+    for (i = 0; i < 300; i++) memcpy(longp + i * 6, " hello", 6); /* ctx is 512 */
+    run_steps(s, longp, &p, &tok, 1);
+    pos = cmol_session_pos(s);
+    CHECK(cmol_begin(s, longp, &p) == CMOL_ERR_CTX_FULL, "begin reports CTX_FULL");
+    CHECK(cmol_session_pos(s) == pos,                    "session left as it was");
+    CHECK(cmol_begin(s, " ok", &p) == CMOL_OK,           "a shorter prompt still works");
+    cmol_session_release(s);
+}
+
 static void live_test_multi_turn(cmol_model_t *m) {
     printf("\n[Live: multi-turn (KV cache accumulation)]\n");
     if (!m) { printf("  SKIP  (no model)\n"); return; }
@@ -468,6 +637,7 @@ int main(void) {
     test_load_null_args();
     test_session_null_guards();
     test_generate_null_args();
+    test_step_null_args();
     test_arena_estimate_null();
     test_encode_null_guards();
     test_chatml_format();
@@ -490,6 +660,11 @@ int main(void) {
     live_test_callback_abort(m);
     live_test_session_reset(m);
     live_test_multi_turn(m);
+    live_test_step(m);
+    live_test_interleave(m);
+    live_test_continue(m);
+    live_test_rewind(m);
+    live_test_ctx_full(m);
     live_test_repeat_window(m);
 
     cmol_free(m);

@@ -154,11 +154,12 @@ Q6\_K value reconstruction: `lo | (hi << 4) - 32`, range `[-32, 31]`.
 9. Allocate per-session: `session_slots[]`, `kvcache.k/v`, `scratch`, `token_buf` all from arena
 10. `pool_free` bitmask, `pthread_mutex_init()`
 
-`cmol_generate()` pipeline:
-1. `cmol_tokenizer_encode()` prompt → `session->token_buf`
-2. Prefill: `cmol_model_prefill(token, pos++)` (no logits), then `cmol_model_forward()` for the last prompt token; `kvcache.n_tokens` updated after
-3. Sample: `cmol_sample(logits, ...)` → next token; decode → `on_token` callback
-4. Stop on EOS, `max_new_tokens`, full context, or callback returning non-zero
+Generation: `cmol_generate()` is a loop over `cmol_begin()` + `cmol_step()`; state is in `session->gen`.
+1. `cmol_begin()`: encode the prompt → `session->token_buf`, copy params, seed RNG and repeat window. No inference. Prompt too long → `CMOL_ERR_CTX_FULL`
+2. `cmol_step()`: at most one forward pass. Prompt tokens use `cmol_model_prefill()` (no logits) except the last; then forward the pending token and sample the next
+3. Done on EOS, `max_new_tokens` (0 = read the prompt only) or full context
+- `gen.pending`: sampled and returned, but not in the KV cache yet. After a cut-short reply the next `cmol_begin()` puts it in front of the prompt. EOS never becomes pending; `cmol_format_chatml_turn()` writes `<|im_end|>`
+- `cmol_session_rewind()` lowers `kvcache.n_tokens`, ends the run and drops `pending`
 
 Arena size per session:
 - KV cache: `2 × n_layers × max_ctx × n_kv_heads × d_head × 4` bytes

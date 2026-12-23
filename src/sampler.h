@@ -46,8 +46,6 @@ uint64_t cmol_rng_next(uint64_t state[4]);
  * `n_tokens` — number of valid entries in `tokens` (≤ CMOL_REPEAT_BUF).
  * `penalty`  — multiplier; values ≤ 1.0f are a no-op.
  */
-#define CMOL_REPEAT_BUF 128
-
 void cmol_apply_repeat_penalty(float *logits, int vocab_size,
                                 const int32_t *tokens, int n_tokens,
                                 float penalty);
