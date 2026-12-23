@@ -457,6 +457,41 @@ static void test_prefill(void) {
     free_micro_tensors();
 }
 
+static void test_attn_loops(void) {
+    SECTION("attention inner loops vs naive");
+
+    static const int dims[] = { 4, 16, 20, 64, 67 };
+    static const int lens[] = { 1, 3, 4, 7, 33 };
+    enum { STRIDE = 70, MAXN = 33, MAXD = 67 };
+    static float kv[STRIDE * MAXN];
+    float q[MAXD], got[MAXN], out[MAXD + 1];
+    int scores_ok = 1, sum_ok = 1, guard_ok = 1, a, b, t, i;
+
+    for (i = 0; i < STRIDE * MAXN; i++) kv[i] = (float)((i * 37) % 101 - 50) / 50.0f;
+    for (i = 0; i < MAXD; i++)          q[i]  = (float)((i * 53) % 89 - 44) / 44.0f;
+
+    for (a = 0; a < 5; a++) for (b = 0; b < 5; b++) {
+        int d = dims[a], n = lens[b];
+        cmol_attn_scores(got, q, kv, STRIDE, n, d, 0.125f);
+        for (t = 0; t < n; t++) {
+            float ref = 0.0f;
+            for (i = 0; i < d; i++) ref += q[i] * kv[t * STRIDE + i];
+            if (!NEAR(got[t], ref * 0.125f)) scores_ok = 0;
+        }
+        for (i = 0; i <= MAXD; i++) out[i] = 1.0f; /* must accumulate */
+        cmol_attn_weighted_sum(out, got, kv, STRIDE, n, d);
+        for (i = 0; i < d; i++) {
+            float ref = 1.0f;
+            for (t = 0; t < n; t++) ref += got[t] * kv[t * STRIDE + i];
+            if (!NEAR(out[i], ref)) sum_ok = 0;
+        }
+        for (i = d; i <= MAXD; i++) if (out[i] != 1.0f) guard_ok = 0;
+    }
+    CHECK(scores_ok, "scores match for all head sizes and lengths");
+    CHECK(sum_ok,    "weighted sum matches for all head sizes and lengths");
+    CHECK(guard_ok,  "weighted sum writes only d_head values");
+}
+
 /* =========================================================================
  * 6. Verify scratch minimum size formula
  *    (just checks that scratch_size >= minimum, no crash)
@@ -492,6 +527,7 @@ int main(void) {
     test_rope();
     test_forward();
     test_prefill();
+    test_attn_loops();
     test_scratch_size();
 
     printf("\n=== %d/%d passed", g_pass, g_tests);

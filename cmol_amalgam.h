@@ -874,6 +874,18 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
                         cmol_tensor_t        *tensors,
                         int                   n_tensors);
 
+/* ---- Inner loops exposed for unit testing ----------------------------- */
+
+/* scores[t] = scale * dot(q, k + t*stride)  for t in [0, n) */
+void cmol_attn_scores(float *restrict scores, const float *restrict q,
+                      const float *restrict k, int stride,
+                      int n, int d_head, float scale);
+
+/* out[i] += sum over t in [0, n) of scores[t] * v[t*stride + i] */
+void cmol_attn_weighted_sum(float *restrict out, const float *restrict scores,
+                            const float *restrict v, int stride,
+                            int n, int d_head);
+
 /* ===== src/model.h ===== */
 /*
  * model.h — transformer forward pass
@@ -3684,6 +3696,49 @@ cmol_err_t cmol_model_prefill(const cmol_model_t  *model,
 #include <string.h>  /* memcpy, memset */
 #include <math.h>    /* sqrtf          */
 
+/* =========================================================================
+ * Attention inner loops
+ *
+ * Plain C, shaped so compilers vectorise it at -O3: strict IEEE rules forbid
+ * reordering a single running sum, so the dot product keeps independent lanes.
+ * On an M1 this is as fast as NEON intrinsics.
+ * ====================================================================== */
+
+#define ATTN_LANES 16
+
+void cmol_attn_scores(float *restrict scores, const float *restrict q,
+                      const float *restrict k, int stride,
+                      int n, int d_head, float scale) {
+    int t, i, j;
+    for (t = 0; t < n; t++, k += stride) {
+        float acc[ATTN_LANES] = { 0.0f };
+        float sum = 0.0f;
+        for (i = 0; i + ATTN_LANES <= d_head; i += ATTN_LANES)
+            for (j = 0; j < ATTN_LANES; j++) acc[j] += q[i + j] * k[i + j];
+        for (; i < d_head; i++) sum += q[i] * k[i];
+        for (j = 0; j < 8; j++) acc[j] += acc[j + 8];
+        for (j = 0; j < 4; j++) acc[j] += acc[j + 4];
+        sum += (acc[0] + acc[2]) + (acc[1] + acc[3]);
+        scores[t] = sum * scale;
+    }
+}
+
+void cmol_attn_weighted_sum(float *restrict out, const float *restrict scores,
+                            const float *restrict v, int stride,
+                            int n, int d_head) {
+    int t, i;
+    /* Four positions per pass: a quarter of the loads and stores of `out`. */
+    for (t = 0; t + 4 <= n; t += 4, v += 4 * (size_t)stride) {
+        const float *v1 = v + stride, *v2 = v1 + stride, *v3 = v2 + stride;
+        float s0 = scores[t],     s1 = scores[t + 1];
+        float s2 = scores[t + 2], s3 = scores[t + 3];
+        for (i = 0; i < d_head; i++)
+            out[i] += s0 * v[i] + s1 * v1[i] + s2 * v2[i] + s3 * v3[i];
+    }
+    for (; t < n; t++, v += stride)
+        for (i = 0; i < d_head; i++) out[i] += scores[t] * v[i];
+}
+
 /*
  * cmol_attn_forward
  *
@@ -3781,28 +3836,14 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
         int    h_kv  = h * n_kv_heads / n_heads;   /* GQA head mapping */
         float *qh    = q + h * d_head;
         float *out_h = out + h * d_head;
-        int    t, i;
+        size_t base  = (size_t)layer * kvcache->max_tokens * stride
+                     + h_kv * d_head;
 
-        /* Compute attention scores for this head over all past tokens */
-        for (t = 0; t < seqlen; t++) {
-            const float *kh = kvcache->k
-                + ((size_t)layer * kvcache->max_tokens + t) * stride
-                + h_kv * d_head;
-            float dot = 0.0f;
-            for (i = 0; i < d_head; i++) dot += qh[i] * kh[i];
-            scores[t] = dot * scale;
-        }
-
+        cmol_attn_scores(scores, qh, kvcache->k + base, stride,
+                         seqlen, d_head, scale);
         cmol_softmax(scores, seqlen);
-
-        /* Weighted sum of cached V vectors */
-        for (t = 0; t < seqlen; t++) {
-            const float *vh = kvcache->v
-                + ((size_t)layer * kvcache->max_tokens + t) * stride
-                + h_kv * d_head;
-            float s = scores[t];
-            for (i = 0; i < d_head; i++) out_h[i] += s * vh[i];
-        }
+        cmol_attn_weighted_sum(out_h, scores, kvcache->v + base, stride,
+                               seqlen, d_head);
     }
 
     /* ── 6. Output projection: wo @ out → (via q as temp) → out ──────── */
