@@ -16,7 +16,7 @@ make amalgamate      # Generate cmol_amalgam.h single-header
 make fetch-smol2-135m        # ~90 MB  Q4_K_M — fits RPi Zero W
 make fetch-smol2-360m        # ~230 MB Q4_K_M
 make fetch-smol2-1.7b        # ~1.1 GB Q4_K_M
-make fetch-smol3-1.7b        # ~1.1 GB Q4_K_M  (NoPE + QK-norm)
+make fetch-smol3-3b          # ~1.9 GB Q4_K_M  (NoPE)
 make fetch-smol2-1.7b QUANT=Q8_0   # override quantisation level
 
 # Run live GGUF integration tests
@@ -103,7 +103,10 @@ Each kernel uses `__attribute__((target(...)))` — no global `-march` required 
 
 ### SmolLM3 Features
 
-- **NoPE**: `no_rope_layer_interval > 0` → skip RoPE when `(layer+1) % interval == 0`
+- **NoPE**: `no_rope_layer_interval > 0` → skip RoPE when `(layer+1) % interval == 0`;
+  defaults to 4 for `smollm3` (not recorded in GGUF files, hardcoded in llama.cpp too)
+- **Supported models**: `cmol_gguf_check_supported()` rejects anything the forward pass would get
+  wrong with `CMOL_ERR_UNSUPPORTED`; extend its allowlists when adding an architecture or tensor
 - **QK-norm**: `blk.{i}.attn_q_norm.weight` / `attn_k_norm.weight`, shape `[d_head]`,
   applied per-head with shared weight; absent → silently skipped (SmolLM2 compatible)
 - **YARN**: `yarn_factor_x100` parsed and stored in `hparams`; not yet applied in RoPE (deferred to Phase 7)

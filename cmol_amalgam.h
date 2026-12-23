@@ -478,13 +478,17 @@ typedef struct {
     int     tie_embeddings;        /* 1 if lm_head == token_embd          */
 
     /* SmolLM3 / NoPE hybrid: every no_rope_layer_interval-th layer
-     * skips RoPE entirely.  0 means standard RoPE on all layers.        */
+     * skips RoPE entirely.  0 means standard RoPE on all layers.
+     * Defaults to 4 for smollm3: GGUF files do not record it.           */
     int     no_rope_layer_interval;
 
     /* YARN context extension (inference-time RoPE scaling).
      * 0 = disabled (use native model_max_ctx).
      * Phase 5 will implement the actual YARN computation.               */
     int     yarn_factor_x100;      /* factor * 100, e.g. 200 for 2.0     */
+
+    /* attention.key_length if present, else 0.  Must equal d_head.      */
+    int     key_length;
 
     /* Architecture string from general.architecture, e.g. "llama".     */
     char    arch[32];
@@ -706,6 +710,16 @@ cmol_tensor_t *cmol_gguf_find_tensor(cmol_tensor_t *tensors, int n,
 cmol_err_t cmol_gguf_peek(const char     *path,
                            cmol_hparams_t *hparams_out,
                            size_t         *n_tensors_out);
+
+/*
+ * cmol_gguf_check_supported — reject models the forward pass would run
+ * incorrectly: unknown architecture, unsupported tensor types, RoPE scaling,
+ * a head size other than d_model/n_heads, or any tensor we would not use
+ * (e.g. bias terms, rope_freqs, extra norms, experts).
+ * Returns CMOL_OK or CMOL_ERR_UNSUPPORTED.
+ */
+cmol_err_t cmol_gguf_check_supported(const cmol_hparams_t *hp,
+                                     const cmol_tensor_t  *tensors, int n);
 
 /* ===== src/tokenizer.h ===== */
 /*
@@ -1268,6 +1282,7 @@ static const uint8_t GV_WIDTH[] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
 #define SUFFIX_RMS_EPS      "attention.layer_norm_rms_epsilon"
 #define SUFFIX_VOCAB_SIZE   "vocab_size"
 #define SUFFIX_NO_ROPE      "attention.no_rope_layer_interval"
+#define SUFFIX_KEY_LENGTH   "attention.key_length"
 #define SUFFIX_ROPE_SCALING "rope.scaling.type"   /* YARN etc. — Phase 5 */
 
 /* Non-prefixed keys */
@@ -1533,6 +1548,7 @@ static cmol_err_t read_kv(gcur_t *c, cmol_arena_t *a, char *arch,
         else if (kmatch(key, arch, SUFFIX_KV_HEADS))  hp->n_kv_heads            = (int)v;
         else if (kmatch(key, arch, SUFFIX_VOCAB_SIZE))hp->vocab_size            = (int)v;
         else if (kmatch(key, arch, SUFFIX_NO_ROPE))   hp->no_rope_layer_interval= (int)v;
+        else if (kmatch(key, arch, SUFFIX_KEY_LENGTH))hp->key_length            = (int)v;
         else if (!strcmp(key, K_TOK_BOS))             tok->bos_id               = (int32_t)v;
         else if (!strcmp(key, K_TOK_EOS))             tok->eos_id               = (int32_t)v;
         else if (!strcmp(key, K_TOK_UNK))             tok->unk_id               = (int32_t)v;
@@ -1587,15 +1603,53 @@ static cmol_err_t read_kv(gcur_t *c, cmol_arena_t *a, char *arch,
 
     /* ---- YARN / rope scaling (Phase 5) — log intent, skip for now --- */
     if (vtype == GV_STRING && kmatch(key, arch, SUFFIX_ROPE_SCALING)) {
-        /* Read the type string so we can record it, but don't act on it yet */
-        gcur_str_skip(c);
-        hp->yarn_factor_x100 = -1;  /* -1 = "present but unimplemented"  */
+        const char *s = gcur_str(c, a);
+        if (s && strcmp(s, "none") != 0)
+            hp->yarn_factor_x100 = -1;  /* -1 = "present but unimplemented"  */
         return c->err ? CMOL_ERR_INVALID : CMOL_OK;
     }
 
     /* ---- Everything else (skip) -------------------------------------- */
     skip_value(c, vtype);
     return c->err ? CMOL_ERR_INVALID : CMOL_OK;
+}
+
+/* =========================================================================
+ * Architecture support
+ * ====================================================================== */
+
+static int arch_supported(const char *arch) {
+    return !strcmp(arch, "llama") || !strcmp(arch, "smollm3");
+}
+
+/* Settings implied by the architecture but absent from the file.
+ * The no-RoPE interval is hardcoded in llama.cpp too (models/smollm3.cpp). */
+static void arch_defaults(cmol_hparams_t *hp) {
+    if (!strcmp(hp->arch, "smollm3") && hp->no_rope_layer_interval == 0)
+        hp->no_rope_layer_interval = 4;
+}
+
+static int tensor_name_known(const char *name) {
+    static const char *const top[] = {
+        "token_embd.weight", "output_norm.weight", "output.weight"
+    };
+    static const char *const blk[] = {
+        "attn_norm.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight",
+        "attn_output.weight", "attn_q_norm.weight", "attn_k_norm.weight",
+        "ffn_norm.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"
+    };
+    size_t i;
+    for (i = 0; i < sizeof top / sizeof top[0]; i++)
+        if (!strcmp(name, top[i])) return 1;
+
+    if (strncmp(name, "blk.", 4) != 0) return 0;
+    name += 4;
+    if (*name < '0' || *name > '9') return 0;
+    while (*name >= '0' && *name <= '9') name++;
+    if (*name++ != '.') return 0;
+    for (i = 0; i < sizeof blk / sizeof blk[0]; i++)
+        if (!strcmp(name, blk[i])) return 1;
+    return 0;
 }
 
 /* =========================================================================
@@ -1612,6 +1666,20 @@ static size_t tensor_nbytes(cmol_dtype_t dtype, int64_t n_elems) {
         case CMOL_DTYPE_Q6_K: return (size_t)(n_elems / 256) * 210;
         default:               return 0;
     }
+}
+
+cmol_err_t cmol_gguf_check_supported(const cmol_hparams_t *hp,
+                                     const cmol_tensor_t  *tensors, int n) {
+    int i;
+    if (!arch_supported(hp->arch))                        return CMOL_ERR_UNSUPPORTED;
+    if (hp->yarn_factor_x100 != 0)                        return CMOL_ERR_UNSUPPORTED;
+    if (hp->key_length != 0 && hp->key_length != hp->d_head)
+        return CMOL_ERR_UNSUPPORTED;
+    for (i = 0; i < n; i++) {
+        if (tensor_nbytes(tensors[i].dtype, 256) == 0)    return CMOL_ERR_UNSUPPORTED;
+        if (!tensor_name_known(tensors[i].name))          return CMOL_ERR_UNSUPPORTED;
+    }
+    return CMOL_OK;
 }
 
 /* =========================================================================
@@ -1686,6 +1754,7 @@ cmol_err_t cmol_gguf_parse(const cmol_mmap_t *mmap,
     }
     if (c.err) return CMOL_ERR_INVALID;
 
+    arch_defaults(hp);
     if (hp->n_kv_heads == 0)  hp->n_kv_heads = hp->n_heads;
     if (hp->n_heads > 0)      hp->d_head     = hp->d_model / hp->n_heads;
     if (hp->vocab_size == 0)  hp->vocab_size  = tok->vocab_size;
@@ -1792,7 +1861,11 @@ cmol_err_t cmol_gguf_peek(const char     *path,
                 arch[alen] = '\0';
                 strncpy(hp.arch, arch, sizeof(hp.arch) - 1);
                 c.pos += (size_t)alen;
-            } else { skip_value(&c, GV_STRING); }
+            } else {
+                /* alen was already consumed; no supported name is this long */
+                err = CMOL_ERR_UNSUPPORTED;
+                goto done;
+            }
             continue;
         }
 
@@ -1816,7 +1889,10 @@ cmol_err_t cmol_gguf_peek(const char     *path,
         }
     }
 
-    if (!c.err) {
+    if (!c.err && !arch_supported(hp.arch)) {
+        err = CMOL_ERR_UNSUPPORTED;
+    } else if (!c.err) {
+        arch_defaults(&hp);
         if (hp.n_kv_heads == 0) hp.n_kv_heads = hp.n_heads;
         if (hp.n_heads > 0)     hp.d_head     = hp.d_model / hp.n_heads;
         *hp_out        = hp;
@@ -4315,6 +4391,8 @@ cmol_model_t *cmol_load(const char          *gguf_path,
     rc = cmol_gguf_parse(&m->mmap, &m->arena,
                           &m->hparams, &m->tensors, &m->n_tensors,
                           &m->tokenizer);
+    if (rc == CMOL_OK)
+        rc = cmol_gguf_check_supported(&m->hparams, m->tensors, m->n_tensors);
     if (rc != CMOL_OK) {
         cmol_mmap_close(&m->mmap);
         free(buf);

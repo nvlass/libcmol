@@ -75,13 +75,17 @@ typedef struct {
     int     tie_embeddings;        /* 1 if lm_head == token_embd          */
 
     /* SmolLM3 / NoPE hybrid: every no_rope_layer_interval-th layer
-     * skips RoPE entirely.  0 means standard RoPE on all layers.        */
+     * skips RoPE entirely.  0 means standard RoPE on all layers.
+     * Defaults to 4 for smollm3: GGUF files do not record it.           */
     int     no_rope_layer_interval;
 
     /* YARN context extension (inference-time RoPE scaling).
      * 0 = disabled (use native model_max_ctx).
      * Phase 5 will implement the actual YARN computation.               */
     int     yarn_factor_x100;      /* factor * 100, e.g. 200 for 2.0     */
+
+    /* attention.key_length if present, else 0.  Must equal d_head.      */
+    int     key_length;
 
     /* Architecture string from general.architecture, e.g. "llama".     */
     char    arch[32];
