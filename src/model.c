@@ -18,20 +18,17 @@
  *                              blk.{i}.attn_k_norm.weight (optional, SmolLM3)
  *                              blk.{i}.ffn_gate.weight / ffn_up / ffn_down
  *
- * Scratch layout (in floats) — set up by cmol_model_forward:
- *   [0]                     x[d_model]               residual stream
- *   [d]                     xnorm[d_model]            post-RMSNorm temp
- *   [2d]                    q[d_model]                Q projection / attn-concat temp
- *   [3d]                    k_buf[kv_dim]             K projection
- *   [3d+kv]                 v_buf[kv_dim]             V projection
- *   [3d+2*kv]               scores[max_ctx]           attention score scratch
- *   [3d+2*kv+ctx]           attn_out[d_model]         attn output (reused for ffn down)
- *   [4d+2*kv+ctx]           ffn_gate[d_ffn]           gate activation
- *   [4d+2*kv+ctx+ffn]       ffn_up[d_ffn]             up   activation
- *   [4d+2*kv+ctx+2*ffn]     logits[vocab_size]        output logits
- *
- * Minimum scratch_size (bytes):
- *   (5*d_model + 2*n_kv_heads*d_head + max_ctx + 2*d_ffn + vocab_size) * sizeof(float)
+ * Scratch layout, in order (floats; size in cmol_scratch_floats):
+ *   x[d_model]              residual stream
+ *   xnorm[d_model]          post-RMSNorm temp
+ *   q[n_heads*d_head]       Q projection, then concatenated attention output
+ *   k_buf[kv_dim]           K projection   (kv_dim = n_kv_heads*d_head)
+ *   v_buf[kv_dim]           V projection
+ *   scores[max_ctx]         attention score scratch
+ *   attn_out[d_model]       attention output (reused for ffn down)
+ *   ffn_gate[d_ffn]         gate activation
+ *   ffn_up[d_ffn]           up activation
+ *   logits[vocab_size]      output logits
  */
 
 #include "model.h"
@@ -134,35 +131,46 @@ void cmol_swiglu(const float *gate, const float *up, float *out, int n) {
  *
  * Note: LLaMA uses NORM style (adjacent pairs), not NEOX style (split halves).
  */
+static void rope_rotate(float *x, int n_heads, int head_dim, int pos,
+                        float freq_base, int split) {
+    int half = head_dim / 2;
+    int h, i;
+    for (i = 0; i < half; i++) {
+        float theta = (float)pos /
+                      powf(freq_base, (float)(2 * i) / (float)head_dim);
+        float cs = cosf(theta), sn = sinf(theta);
+        int   ia = split ? i        : 2 * i;
+        int   ib = split ? i + half : 2 * i + 1;
+        for (h = 0; h < n_heads; h++) {
+            float *p = x + h * head_dim;
+            float  a = p[ia], b = p[ib];
+            p[ia] = a * cs - b * sn;
+            p[ib] = a * sn + b * cs;
+        }
+    }
+}
+
 void cmol_rope_apply(float *q, float *k,
                      int pos, int n_heads, int n_kv_heads,
                      int head_dim, float freq_base) {
-    int half = head_dim / 2;
-    int h, i;
+    rope_rotate(q, n_heads,    head_dim, pos, freq_base, 0);
+    rope_rotate(k, n_kv_heads, head_dim, pos, freq_base, 0);
+}
 
-    for (h = 0; h < n_heads; h++) {
-        float *qh = q + h * head_dim;
-        for (i = 0; i < half; i++) {
-            float theta = (float)pos /
-                          powf(freq_base, (float)(2 * i) / (float)head_dim);
-            float cs = cosf(theta), sn = sinf(theta);
-            float q0 = qh[2 * i], q1 = qh[2 * i + 1];
-            qh[2 * i]     = q0 * cs - q1 * sn;
-            qh[2 * i + 1] = q0 * sn + q1 * cs;
-        }
-    }
+void cmol_rope_apply_split(float *q, float *k,
+                           int pos, int n_heads, int n_kv_heads,
+                           int head_dim, float freq_base) {
+    rope_rotate(q, n_heads,    head_dim, pos, freq_base, 1);
+    rope_rotate(k, n_kv_heads, head_dim, pos, freq_base, 1);
+}
 
-    for (h = 0; h < n_kv_heads; h++) {
-        float *kh = k + h * head_dim;
-        for (i = 0; i < half; i++) {
-            float theta = (float)pos /
-                          powf(freq_base, (float)(2 * i) / (float)head_dim);
-            float cs = cosf(theta), sn = sinf(theta);
-            float k0 = kh[2 * i], k1 = kh[2 * i + 1];
-            kh[2 * i]     = k0 * cs - k1 * sn;
-            kh[2 * i + 1] = k0 * sn + k1 * cs;
-        }
-    }
+size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx) {
+    return 3u * (size_t)hp->d_model
+         + (size_t)hp->n_heads * (size_t)hp->d_head
+         + 2u * (size_t)hp->n_kv_heads * (size_t)hp->d_head
+         + (size_t)max_ctx
+         + 2u * (size_t)hp->d_ffn
+         + (size_t)hp->vocab_size;
 }
 
 /* =========================================================================
@@ -196,8 +204,8 @@ static float *model_run(const cmol_model_t  *model,
     float *scratch   = session->scratch;
     float *x         = scratch;                           /* [d]       */
     float *xnorm     = x       + d;                      /* [d]       */
-    float *q_buf     = xnorm   + d;                      /* [d]       */
-    float *k_buf     = q_buf   + d;                      /* [kv]      */
+    float *q_buf     = xnorm   + d;                      /* [heads*d_head] */
+    float *k_buf     = q_buf   + hp->n_heads * hp->d_head;                    /* [kv]      */
     float *v_buf     = k_buf   + kv;                     /* [kv]      */
     float *scores    = v_buf   + kv;                     /* [ctx]     */
     float *attn_out  = scores  + ctx;                    /* [d]       */

@@ -86,6 +86,7 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     int d_head     = hp->d_head;
     int d_model    = hp->d_model;
     int kv_dim     = n_kv_heads * d_head;
+    int q_dim      = n_heads * d_head;   /* may differ from d_model */
 
     /* ── 1. Project Q, K, V ─────────────────────────────────────────── */
     cmol_tensor_t *wq = cmol__find_blk(tensors, n_tensors, layer, "attn_q.weight");
@@ -97,7 +98,7 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
         return;
     }
 
-    kn->matmul(q,     wq->data, xnorm, d_model, d_model, 1, wq->dtype);
+    kn->matmul(q,     wq->data, xnorm, q_dim,   d_model, 1, wq->dtype);
     kn->matmul(k_buf, wk->data, xnorm, kv_dim,  d_model, 1, wk->dtype);
     kn->matmul(v_buf, wv->data, xnorm, kv_dim,  d_model, 1, wv->dtype);
 
@@ -127,9 +128,9 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
         int nope = hp->no_rope_layer_interval > 0
                    && (layer + 1) % hp->no_rope_layer_interval == 0;
         if (!nope)
-            cmol_rope_apply(q, k_buf, pos,
-                            n_heads, n_kv_heads, d_head,
-                            hp->rope_freq_base);
+            (hp->rope_split ? cmol_rope_apply_split : cmol_rope_apply)(
+                q, k_buf, pos, n_heads, n_kv_heads, d_head,
+                hp->rope_freq_base);
     }
 
     /* ── 4. Write K, V into cache at position `pos` ──────────────────── */
@@ -149,27 +150,22 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     int   stride = n_kv_heads * d_head;
     int   h;
 
-    memset(out, 0, (size_t)d_model * sizeof(float));
-
+    /* Each head's query is finished with once its scores are computed, so the
+     * head's output overwrites it: q ends up as the concatenated output. */
     for (h = 0; h < n_heads; h++) {
         int    h_kv  = h * n_kv_heads / n_heads;   /* GQA head mapping */
         float *qh    = q + h * d_head;
-        float *out_h = out + h * d_head;
         size_t base  = (size_t)layer * kvcache->max_tokens * stride
                      + h_kv * d_head;
 
         cmol_attn_scores(scores, qh, kvcache->k + base, stride,
                          seqlen, d_head, scale);
         cmol_softmax(scores, seqlen);
-        cmol_attn_weighted_sum(out_h, scores, kvcache->v + base, stride,
+        memset(qh, 0, (size_t)d_head * sizeof(float));
+        cmol_attn_weighted_sum(qh, scores, kvcache->v + base, stride,
                                seqlen, d_head);
     }
 
-    /* ── 6. Output projection: wo @ out → (via q as temp) → out ──────── */
-    /*
-     * q is no longer needed (RoPE and KV write are done), so we copy
-     * the attention result there and matmul into `out`.
-     */
-    memcpy(q, out, (size_t)d_model * sizeof(float));
-    kn->matmul(out, wo->data, q, d_model, d_model, 1, wo->dtype);
+    /* ── 6. Output projection: wo @ q → out ──────────────────────────── */
+    kn->matmul(out, wo->data, q, d_model, q_dim, 1, wo->dtype);
 }

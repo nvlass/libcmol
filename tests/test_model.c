@@ -457,6 +457,27 @@ static void test_prefill(void) {
     free_micro_tensors();
 }
 
+static void test_rope_split(void) {
+    SECTION("cmol_rope_apply_split");
+    /* The same rotation as the adjacent-pair form, on permuted dimensions. */
+    enum { DH = 8, H = 2 };
+    float adj[H * DH], split[H * DH], k1[DH] = { 0 }, k2[DH] = { 0 };
+    int h, i, ok = 1, moved = 0;
+    for (h = 0; h < H; h++) for (i = 0; i < DH / 2; i++) {
+        adj[h*DH + 2*i]     = split[h*DH + i]        = 0.5f + (float)(h*DH + i);
+        adj[h*DH + 2*i + 1] = split[h*DH + i + DH/2] = 1.0f - 0.3f * (float)i;
+    }
+    cmol_rope_apply      (adj,   k1, 5, H, 1, DH, 10000.0f);
+    cmol_rope_apply_split(split, k2, 5, H, 1, DH, 10000.0f);
+    for (h = 0; h < H; h++) for (i = 0; i < DH / 2; i++) {
+        if (!NEAR(adj[h*DH + 2*i],     split[h*DH + i]))        ok = 0;
+        if (!NEAR(adj[h*DH + 2*i + 1], split[h*DH + i + DH/2])) ok = 0;
+        if (!NEAR(split[h*DH + i], 0.5f + (float)(h*DH + i)))   moved = 1;
+    }
+    CHECK(ok,    "split pairs match adjacent pairs after permutation");
+    CHECK(moved, "rotation is not the identity at pos > 0");
+}
+
 static void test_attn_loops(void) {
     SECTION("attention inner loops vs naive");
 
@@ -528,6 +549,7 @@ int main(void) {
     test_forward();
     test_prefill();
     test_attn_loops();
+    test_rope_split();
     test_scratch_size();
 
     printf("\n=== %d/%d passed", g_pass, g_tests);

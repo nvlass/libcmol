@@ -37,6 +37,7 @@ int main(int argc, char **argv) {
     }
 
     cmol_config_t     cfg    = CMOL_DEFAULT_CONFIG;
+    cfg.max_sessions = 1;  /* each session reserves its own KV cache */
     cmol_gen_params_t params = CMOL_DEFAULT_PARAMS;
     const char       *system = NULL;  /* NULL = omit system turn */
 
