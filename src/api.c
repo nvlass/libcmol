@@ -62,20 +62,22 @@ static size_t cmol__arena_size(const cmol_hparams_t *hp,
                                 size_t                n_tensors) {
     int ns    = cfg->max_sessions;
     int ctx   = cfg->max_ctx;
-    int d     = hp->d_model;
     int kv    = hp->n_kv_heads * hp->d_head;
-    int d_ffn = hp->d_ffn;
-    int vocab = hp->vocab_size;
     int nl    = hp->n_layers;
 
     /* Tensor descriptors */
     size_t tensor_descs = n_tensors * sizeof(cmol_tensor_t);
 
-    /* Tokenizer raw data (vocab strings, scores, token_type, merge arrays)
-     * + tokenizer_build tables (decoded_vocab, vocab_sort_idx, merge_result,
-     * msort_idx, decoded strings).
-     * Upper bound: vocab_size * 80 covers all arenas for SmolLM2/3. */
-    size_t tokenizer = (size_t)vocab * 80u;
+    /* Tokenizer, from sizes measured by cmol_gguf_peek().  Strings are stored
+     * in the file with an 8-byte length, which covers our NUL terminators:
+     *   every metadata string          <= meta_bytes
+     *   decoded_vocab strings          <= vocab_bytes
+     *   per vocab entry: 2 pointers, score, type, 2 sort indices, special id
+     *   per merge: raw pointer, left, right, result, sort index            */
+    size_t tokenizer = hp->meta_bytes + hp->vocab_bytes
+                     + (size_t)hp->n_vocab_entries * 40u
+                     + (size_t)hp->n_merge_entries * 24u
+                     + n_tensors * CMOL_MAX_TENSOR_NAME;
 
     /* Session slot structs */
     size_t session_structs = (size_t)ns * sizeof(struct cmol_session);
@@ -84,14 +86,7 @@ static size_t cmol__arena_size(const cmol_hparams_t *hp,
     size_t kv_per_session = 2u
         * (size_t)nl * (size_t)ctx * (size_t)kv * sizeof(float);
 
-    /* Per-session scratch:
-     *   x[d] + xnorm[d] + q[d] + k_buf[kv] + v_buf[kv] +
-     *   scores[ctx] + attn_out[d] + ffn_gate[d_ffn] + ffn_up[d_ffn] +
-     *   logits[vocab]                                                  */
-    size_t scratch_per_session = (
-        5u*(size_t)d + 2u*(size_t)kv + (size_t)ctx
-        + 2u*(size_t)d_ffn + (size_t)vocab
-    ) * sizeof(float);
+    size_t scratch_per_session = cmol_scratch_floats(hp, ctx) * sizeof(float);
 
     /* Per-session token buffer for encode during generate */
     size_t tokbuf_per_session = (size_t)ctx * sizeof(int32_t);
@@ -222,17 +217,13 @@ cmol_model_t *cmol_load(const char          *gguf_path,
 
     {
         const cmol_hparams_t *fhp = &m->hparams;
-        int d     = fhp->d_model;
         int kv    = fhp->n_kv_heads * fhp->d_head;
         int ctx   = c.max_ctx;
-        int d_ffn = fhp->d_ffn;
-        int vocab = fhp->vocab_size;
         int nl    = fhp->n_layers;
         int i;
 
         size_t kv_floats = (size_t)nl * (size_t)ctx * (size_t)kv;
-        size_t scratch_floats = 5u*(size_t)d + 2u*(size_t)kv
-                              + (size_t)ctx + 2u*(size_t)d_ffn + (size_t)vocab;
+        size_t scratch_floats = cmol_scratch_floats(fhp, ctx);
 
         for (i = 0; i < c.max_sessions; i++) {
             struct cmol_session *s = &m->session_slots[i];

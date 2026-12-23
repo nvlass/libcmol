@@ -332,6 +332,50 @@ static void test_byte_token_decode(void) {
 }
 
 /* =========================================================================
+ * Tests: byte-level BPE word splitting (tokenizer.ggml.pre) and specials
+ * ====================================================================== */
+
+#define G "\xc4\xa0" /* U+0120: a space in GPT-2's byte alphabet */
+
+static int encodes_to(int pre, const char *text, const int32_t *want, int n) {
+    static const char *vocab[] = { "a", "1", G, "11", G G, G "a", "<t>" };
+    static uint8_t     types[] = { 1, 1, 1, 1, 1, 1, CMOL_TOKEN_USER_DEFINED };
+    static int32_t     ml[]    = { 1, 2, 2 };
+    static int32_t     mr[]    = { 1, 2, 0 };
+    static uint8_t     abuf[4096];
+    int32_t            out[16];
+    cmol_arena_t       arena;
+    cmol_tokenizer_t   tok;
+
+    memset(&tok, 0, sizeof tok);
+    tok.vocab = vocab;      tok.vocab_size = 7;  tok.token_type  = types;
+    tok.merge_left = ml;    tok.merge_right = mr; tok.n_merges   = 3;
+    tok.bos_id = tok.eos_id = tok.unk_id = -1;
+    tok.tok_model = CMOL_TOK_GPT2;
+    tok.pre       = pre;
+    cmol_arena_init(&arena, abuf, sizeof abuf);
+    if (cmol_tokenizer_build(&tok, &arena) != CMOL_OK) return 0;
+    return cmol_tokenizer_encode(&tok, text, out, 16, 0) == n
+        && memcmp(out, want, (size_t)n * sizeof *want) == 0;
+}
+
+static void test_word_splitting(void) {
+    SECTION("Byte-level BPE word splitting");
+    static const int32_t one_by_one[] = { 1, 1, 1, 1 };
+    static const int32_t three_one[]  = { 3, 1, 1 };
+    static const int32_t pairs[]      = { 3, 3 };
+    static const int32_t spaces_a[]   = { 2, 5 };
+    static const int32_t special[]    = { 0, 6, 5 };
+    CHECK(encodes_to(CMOL_PRE_QWEN2,  "1111", one_by_one, 4), "qwen2: digits split singly");
+    CHECK(encodes_to(CMOL_PRE_SMOLLM, "1111", one_by_one, 4), "smollm: digits split singly");
+    CHECK(encodes_to(CMOL_PRE_LLAMA3, "1111", three_one,  3), "llama3: digits in groups of three");
+    CHECK(encodes_to(CMOL_PRE_GPT2,   "1111", pairs,      2), "gpt2: digit runs kept whole");
+    CHECK(encodes_to(CMOL_PRE_QWEN2,  "  a",  spaces_a,   2), "qwen2: last space joins the word");
+    CHECK(encodes_to(CMOL_PRE_GPT2,   "  a",  spaces_a,   2), "gpt2: last space joins the word");
+    CHECK(encodes_to(CMOL_PRE_QWEN2,  "a<t> a", special,  3), "user-defined token matched verbatim");
+}
+
+/* =========================================================================
  * main
  * ====================================================================== */
 
@@ -349,6 +393,8 @@ int main(void) {
     test_decode();
     test_decode_before_build();
     test_byte_token_decode();
+
+    test_word_splitting();
 
     printf("\n=== %d/%d passed", g_pass, g_tests);
     if (g_fail) printf(", %d FAILED", g_fail);

@@ -390,11 +390,11 @@ static void test_smollm3_nope_default(void) {
 }
 
 static cmol_err_t check_with(const char *arch, const char *tensor,
-                             cmol_dtype_t dtype, int key_length, int scaling) {
+                             cmol_dtype_t dtype, int rope_dim, int scaling) {
     cmol_hparams_t hp; cmol_tensor_t t;
     memset(&hp, 0, sizeof hp); memset(&t, 0, sizeof t);
     strncpy(hp.arch, arch, sizeof hp.arch - 1);
-    hp.d_head = 64; hp.key_length = key_length; hp.yarn_factor_x100 = scaling;
+    hp.d_head = 64; hp.rope_dim = rope_dim; hp.yarn_factor_x100 = scaling;
     strncpy(t.name, tensor, sizeof t.name - 1);
     t.dtype = dtype;
     return cmol_gguf_check_supported(&hp, &t, 1);
@@ -406,10 +406,10 @@ static void test_check_supported(void) {
     const char *q = "blk.12.attn_q.weight";
     CHECK(check_with("llama",   q, CMOL_DTYPE_Q4_K, 0,  0) == CMOL_OK, "llama accepted");
     CHECK(check_with("smollm3", q, CMOL_DTYPE_Q8_0, 64, 0) == CMOL_OK, "smollm3 accepted");
-    CHECK(check_with("qwen3",   q, CMOL_DTYPE_Q4_K, 0,  0) == no, "unknown architecture rejected");
+    CHECK(check_with("gemma3",  q, CMOL_DTYPE_Q4_K, 0,  0) == no, "unknown architecture rejected");
     CHECK(check_with("llama",   q, CMOL_DTYPE_Q4_0, 0,  0) == no, "Q4_0 tensor rejected");
     CHECK(check_with("llama",   q, (cmol_dtype_t)99, 0, 0) == no, "unknown dtype rejected");
-    CHECK(check_with("llama",   q, CMOL_DTYPE_Q4_K, 128, 0) == no, "custom head size rejected");
+    CHECK(check_with("llama",   q, CMOL_DTYPE_Q4_K, 128, 0) == no, "partial RoPE rejected");
     CHECK(check_with("llama",   q, CMOL_DTYPE_Q4_K, 0, -1) == no, "RoPE scaling rejected");
     CHECK(check_with("llama", "blk.0.attn_q.bias",  CMOL_DTYPE_F32, 0, 0) == no, "bias rejected");
     CHECK(check_with("llama", "rope_freqs.weight",  CMOL_DTYPE_F32, 0, 0) == no, "rope_freqs rejected");

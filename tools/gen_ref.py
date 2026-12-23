@@ -76,6 +76,8 @@ def load_hparams(reader):
                                       4 if arch == "smollm3" else 0))
 
     # vocab_size from the embedding tensor shape (GGUF: shape[0]=d, shape[1]=vocab)
+    d_head = int(field_scalar(reader, p + "attention.key_length", d // n_h))
+
     tmap = {t.name: t for t in reader.tensors}
     embd = tmap["token_embd.weight"]
     # total elements / d_model = vocab_size
@@ -83,7 +85,7 @@ def load_hparams(reader):
 
     return dict(
         arch=arch, d=d, n_layers=n_lay, n_heads=n_h, n_kv_heads=n_kv,
-        d_head=d // n_h, d_ffn=d_ffn, vocab=vocab,
+        d_head=d_head, rope_split=arch == "qwen3", d_ffn=d_ffn, vocab=vocab,
         eps=eps, freq=freq, nrope_interval=nrope_interval,
         tie_embd="output.weight" not in tmap,
     )
@@ -168,27 +170,31 @@ class RefModel:
                     ss = float(np.mean(kh * kh)) + hp["eps"]
                     k[s:s+dh] = w * (kh / np.sqrt(ss))
 
-            # RoPE, NORM style: rotates adjacent pairs (2i, 2i+1), as llama.cpp
-            # does for LLaMA-arch GGUFs. Skipped for NoPE layers in SmolLM3.
+            # RoPE: rotates adjacent pairs (2i, 2i+1) for llama/smollm3, split
+            # halves (i, i+half) for qwen3. Skipped for NoPE layers in SmolLM3.
             nrope_skip = (hp["nrope_interval"] > 0 and
                           (layer + 1) % hp["nrope_interval"] == 0)
             if not nrope_skip:
+                pair = ((lambda i: (i, i + half)) if hp["rope_split"]
+                        else (lambda i: (2*i, 2*i + 1)))
                 for h in range(n_h):
                     qh = q[h*dh:(h+1)*dh]
                     for i in range(half):
                         theta = pos / (freq ** (2.0 * i / dh))
                         cs, sn = np.cos(theta), np.sin(theta)
-                        q0, q1 = float(qh[2*i]), float(qh[2*i+1])
-                        qh[2*i]     = q0*cs - q1*sn
-                        qh[2*i+1]   = q0*sn + q1*cs
+                        a, b = pair(i)
+                        q0, q1 = float(qh[a]), float(qh[b])
+                        qh[a] = q0*cs - q1*sn
+                        qh[b] = q0*sn + q1*cs
                 for h in range(n_kv):
                     kh = k[h*dh:(h+1)*dh]
                     for i in range(half):
                         theta = pos / (freq ** (2.0 * i / dh))
                         cs, sn = np.cos(theta), np.sin(theta)
-                        k0, k1 = float(kh[2*i]), float(kh[2*i+1])
-                        kh[2*i]     = k0*cs - k1*sn
-                        kh[2*i+1]   = k0*sn + k1*cs
+                        a, b = pair(i)
+                        k0, k1 = float(kh[a]), float(kh[b])
+                        kh[a] = k0*cs - k1*sn
+                        kh[b] = k0*sn + k1*cs
 
             # Write KV cache
             self.kv_k[layer][pos] = k
@@ -197,7 +203,7 @@ class RefModel:
             # GQA scaled dot-product attention
             seqlen   = pos + 1
             scale    = 1.0 / np.sqrt(float(dh))
-            attn_out = np.zeros(d, np.float32)
+            attn_out = np.zeros(n_h * dh, np.float32)
 
             for h in range(n_h):
                 h_kv = h * n_kv // n_h

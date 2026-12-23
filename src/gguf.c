@@ -65,6 +65,7 @@ static const uint8_t GV_WIDTH[] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
 #define SUFFIX_VOCAB_SIZE   "vocab_size"
 #define SUFFIX_NO_ROPE      "attention.no_rope_layer_interval"
 #define SUFFIX_KEY_LENGTH   "attention.key_length"
+#define SUFFIX_ROPE_DIM     "rope.dimension_count"
 #define SUFFIX_ROPE_SCALING "rope.scaling.type"   /* YARN etc. — Phase 5 */
 
 /* Non-prefixed keys */
@@ -74,6 +75,7 @@ static const uint8_t GV_WIDTH[] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
 #define K_TOK_TYPES   "tokenizer.ggml.token_type"
 #define K_TOK_MERGES  "tokenizer.ggml.merges"
 #define K_TOK_MODEL   "tokenizer.ggml.model"
+#define K_TOK_PRE     "tokenizer.ggml.pre"
 #define K_TOK_BOS     "tokenizer.ggml.bos_token_id"
 #define K_TOK_EOS     "tokenizer.ggml.eos_token_id"
 #define K_TOK_UNK     "tokenizer.ggml.unknown_token_id"
@@ -330,7 +332,8 @@ static cmol_err_t read_kv(gcur_t *c, cmol_arena_t *a, char *arch,
         else if (kmatch(key, arch, SUFFIX_KV_HEADS))  hp->n_kv_heads            = (int)v;
         else if (kmatch(key, arch, SUFFIX_VOCAB_SIZE))hp->vocab_size            = (int)v;
         else if (kmatch(key, arch, SUFFIX_NO_ROPE))   hp->no_rope_layer_interval= (int)v;
-        else if (kmatch(key, arch, SUFFIX_KEY_LENGTH))hp->key_length            = (int)v;
+        else if (kmatch(key, arch, SUFFIX_KEY_LENGTH))hp->d_head                = (int)v;
+        else if (kmatch(key, arch, SUFFIX_ROPE_DIM))  hp->rope_dim              = (int)v;
         else if (!strcmp(key, K_TOK_BOS))             tok->bos_id               = (int32_t)v;
         else if (!strcmp(key, K_TOK_EOS))             tok->eos_id               = (int32_t)v;
         else if (!strcmp(key, K_TOK_UNK))             tok->unk_id               = (int32_t)v;
@@ -383,6 +386,15 @@ static cmol_err_t read_kv(gcur_t *c, cmol_arena_t *a, char *arch,
         return c->err ? CMOL_ERR_INVALID : CMOL_OK;
     }
 
+    if (vtype == GV_STRING && !strcmp(key, K_TOK_PRE)) {
+        const char *s = gcur_str(c, a);
+        if (s) tok->pre = !strcmp(s, "qwen2")  ? CMOL_PRE_QWEN2
+                        : !strcmp(s, "smollm") ? CMOL_PRE_SMOLLM
+                        : !strcmp(s, "gpt-2")  ? CMOL_PRE_GPT2
+                                               : CMOL_PRE_LLAMA3;
+        return c->err ? CMOL_ERR_INVALID : CMOL_OK;
+    }
+
     /* ---- YARN / rope scaling (Phase 5) — log intent, skip for now --- */
     if (vtype == GV_STRING && kmatch(key, arch, SUFFIX_ROPE_SCALING)) {
         const char *s = gcur_str(c, a);
@@ -401,7 +413,8 @@ static cmol_err_t read_kv(gcur_t *c, cmol_arena_t *a, char *arch,
  * ====================================================================== */
 
 static int arch_supported(const char *arch) {
-    return !strcmp(arch, "llama") || !strcmp(arch, "smollm3");
+    return !strcmp(arch, "llama") || !strcmp(arch, "smollm3")
+        || !strcmp(arch, "qwen3");
 }
 
 /* Settings implied by the architecture but absent from the file.
@@ -409,6 +422,7 @@ static int arch_supported(const char *arch) {
 static void arch_defaults(cmol_hparams_t *hp) {
     if (!strcmp(hp->arch, "smollm3") && hp->no_rope_layer_interval == 0)
         hp->no_rope_layer_interval = 4;
+    hp->rope_split = !strcmp(hp->arch, "qwen3");
 }
 
 static int tensor_name_known(const char *name) {
@@ -455,8 +469,7 @@ cmol_err_t cmol_gguf_check_supported(const cmol_hparams_t *hp,
     int i;
     if (!arch_supported(hp->arch))                        return CMOL_ERR_UNSUPPORTED;
     if (hp->yarn_factor_x100 != 0)                        return CMOL_ERR_UNSUPPORTED;
-    if (hp->key_length != 0 && hp->key_length != hp->d_head)
-        return CMOL_ERR_UNSUPPORTED;
+    if (hp->rope_dim != 0 && hp->rope_dim != hp->d_head)  return CMOL_ERR_UNSUPPORTED;
     for (i = 0; i < n; i++) {
         if (tensor_nbytes(tensors[i].dtype, 256) == 0)    return CMOL_ERR_UNSUPPORTED;
         if (!tensor_name_known(tensors[i].name))          return CMOL_ERR_UNSUPPORTED;
@@ -538,7 +551,8 @@ cmol_err_t cmol_gguf_parse(const cmol_mmap_t *mmap,
 
     arch_defaults(hp);
     if (hp->n_kv_heads == 0)  hp->n_kv_heads = hp->n_heads;
-    if (hp->n_heads > 0)      hp->d_head     = hp->d_model / hp->n_heads;
+    if (hp->d_head == 0 && hp->n_heads > 0)
+        hp->d_head = hp->d_model / hp->n_heads;
     if (hp->vocab_size == 0)  hp->vocab_size  = tok->vocab_size;
     if (tok->vocab_size == 0) tok->vocab_size  = hp->vocab_size;
 
@@ -662,10 +676,23 @@ cmol_err_t cmol_gguf_peek(const char     *path,
             else if (kmatch(key, arch, SUFFIX_KV_HEADS))   hp.n_kv_heads             = (int)v;
             else if (kmatch(key, arch, SUFFIX_VOCAB_SIZE)) hp.vocab_size             = (int)v;
             else if (kmatch(key, arch, SUFFIX_NO_ROPE))    hp.no_rope_layer_interval = (int)v;
+            else if (kmatch(key, arch, SUFFIX_KEY_LENGTH)) hp.d_head                 = (int)v;
         } else if (have_key && vtype == GV_FLOAT32) {
             float v = gcur_f32(&c);
             if      (kmatch(key, arch, SUFFIX_ROPE_BASE))  hp.rope_freq_base = v;
             else if (kmatch(key, arch, SUFFIX_RMS_EPS))    hp.rms_norm_eps   = v;
+        } else if (have_key && vtype == GV_ARRAY &&
+                   (!strcmp(key, K_TOK_TOKENS) || !strcmp(key, K_TOK_MERGES))) {
+            size_t    start = c.pos;
+            gv_type_t et    = (gv_type_t)gcur_u32(&c);
+            uint64_t  count = gcur_u64(&c);
+            for (uint64_t j = 0; j < count && !c.err; j++) skip_scalar(&c, et);
+            if (!strcmp(key, K_TOK_TOKENS)) {
+                hp.n_vocab_entries = (int)count;
+                hp.vocab_bytes     = c.pos - start;
+            } else {
+                hp.n_merge_entries = (int)count;
+            }
         } else {
             skip_value(&c, vtype);
         }
@@ -676,7 +703,10 @@ cmol_err_t cmol_gguf_peek(const char     *path,
     } else if (!c.err) {
         arch_defaults(&hp);
         if (hp.n_kv_heads == 0) hp.n_kv_heads = hp.n_heads;
-        if (hp.n_heads > 0)     hp.d_head     = hp.d_model / hp.n_heads;
+        if (hp.d_head == 0 && hp.n_heads > 0)
+            hp.d_head = hp.d_model / hp.n_heads;
+        if (hp.vocab_size == 0) hp.vocab_size = hp.n_vocab_entries;
+        hp.meta_bytes = c.pos;
         *hp_out        = hp;
         *n_tensors_out = (size_t)n_tensors;
         err = CMOL_OK;

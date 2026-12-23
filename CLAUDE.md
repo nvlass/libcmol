@@ -17,6 +17,7 @@ make fetch-smol2-135m        # ~90 MB  Q4_K_M — fits RPi Zero W
 make fetch-smol2-360m        # ~230 MB Q4_K_M
 make fetch-smol2-1.7b        # ~1.1 GB Q4_K_M
 make fetch-smol3-3b          # ~1.9 GB Q4_K_M  (NoPE)
+make fetch-qwen3-0.6b        # ~480 MB Q4_K_M  (thinking + tool calls)
 make fetch-smol2-1.7b QUANT=Q8_0   # override quantisation level
 
 # Run live GGUF integration tests
@@ -73,16 +74,10 @@ Row `i` starts at byte offset: `i * row_bytes(in_features, dtype)`.
 
 ### Scratch Buffer (`session->scratch`)
 
-Minimum bytes: `(5*d_model + 2*n_kv_heads*d_head + max_ctx + 2*d_ffn + vocab_size) * 4`
+Size: `cmol_scratch_floats()`; layout: comment at the top of `model.c`.
 
-Layout (all `float*`, contiguous):
-
-```
-x[d]  xnorm[d]  q[d]  k_buf[kv_dim]  v_buf[kv_dim]
-scores[max_ctx]  attn_out[d]  ffn_gate[d_ffn]  ffn_up[d_ffn]  logits[vocab]
-```
-
-`q[d]` is reused as a temp buffer for the `wo` output projection after RoPE/KV-write.
+`q[n_heads*d_head]` may be wider than `d_model` (Qwen3). Each head's attention output
+overwrites its query, so `q` ends up as the input to the `wo` projection.
 
 ### KV Cache
 
@@ -110,6 +105,18 @@ Each kernel uses `__attribute__((target(...)))` — no global `-march` required 
 - **QK-norm**: `blk.{i}.attn_q_norm.weight` / `attn_k_norm.weight`, shape `[d_head]`,
   applied per-head with shared weight; absent → silently skipped (SmolLM2 compatible)
 - **YARN**: `yarn_factor_x100` parsed and stored in `hparams`; not yet applied in RoPE (deferred to Phase 7)
+
+### Qwen3 Features
+
+- **RoPE**: `hparams.rope_split` → pairs `(i, i + d_head/2)` instead of `(2i, 2i+1)`
+- **Head size**: from `attention.key_length`; not `d_model / n_heads`
+- **QK-norm**: same code path as described above
+
+### Tokenizer
+
+`tokenizer.ggml.pre` selects a word-splitting rule (`CMOL_PRE_*`, `pretok_len()`), checked
+against llama.cpp's `/tokenize`. Unknown values fall back to the llama3 rule. ASCII is exact;
+non-ASCII character classes are approximate.
 
 ### Quantised Block Sizes
 
@@ -151,7 +158,7 @@ Q6\_K value reconstruction: `lo | (hi << 4) - 32`, range `[-32, 31]`.
 
 Arena size per session:
 - KV cache: `2 × n_layers × max_ctx × n_kv_heads × d_head × 4` bytes
-- Scratch: `(5×d + 2×kv + ctx + 2×d_ffn + vocab) × 4` bytes
+- Scratch: `cmol_scratch_floats() × 4` bytes
 - Token buf: `max_ctx × 4` bytes
 
 ## Design Constraints

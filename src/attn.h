@@ -23,7 +23,7 @@
  *   6. Output projection (attn_output.weight) into `out`
  *
  * Buffer sizes (in floats):
- *   q       [hp->d_model]                  = n_heads * d_head
+ *   q       [hp->n_heads * hp->d_head]     (d_model for most models)
  *   k_buf   [hp->n_kv_heads * hp->d_head]
  *   v_buf   [hp->n_kv_heads * hp->d_head]
  *   scores  [kvcache->max_tokens]
@@ -34,7 +34,7 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
                         int                   layer,
                         int                   pos,
                         const float          *xnorm,  /* [d_model] RMSNorm'd */
-                        float                *q,      /* [d_model] scratch   */
+                        float                *q,      /* [heads*d_head] scratch */
                         float                *k_buf,  /* [kv_dim]  scratch   */
                         float                *v_buf,  /* [kv_dim]  scratch   */
                         float                *scores, /* [max_ctx] scratch   */

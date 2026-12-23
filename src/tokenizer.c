@@ -1,10 +1,9 @@
 /*
- * tokenizer.c — BPE tokenizer (SentencePiece variant for SmolLM2/3)
+ * tokenizer.c — BPE tokenizer
  * Included by src/cmol.c (unity build); do not compile standalone.
  *
- * Supports CMOL_TOK_LLAMA (SentencePiece-style BPE), used by SmolLM2 and
- * SmolLM3.  CMOL_TOK_GPT2 (byte-level GPT-2 BPE) is stubbed for Phase 3
- * and will be fully implemented if needed for future model variants.
+ * Supports byte-level BPE (tokenizer.ggml.model = "gpt2": SmolLM2/3, Qwen3)
+ * and SentencePiece-style BPE ("llama").
  *
  * Algorithm summary:
  *   1. Pre-tokenize: inject ▁ dummy prefix; replace ' ' with ▁; look up
@@ -186,6 +185,14 @@ static unsigned char gpt2_cp_to_byte(unsigned int cp) {
  * cmol_tokenizer_build
  * ====================================================================== */
 
+/* Tokens written verbatim in prompts, never produced by merging. */
+static int is_special(const cmol_tokenizer_t *tok, int id) {
+    return tok->token_type &&
+           (tok->token_type[id] == CMOL_TOKEN_CONTROL ||
+            tok->token_type[id] == CMOL_TOKEN_USER_DEFINED) &&
+           tok->vocab[id][0] != '\0';
+}
+
 cmol_err_t cmol_tokenizer_build(cmol_tokenizer_t *tok, cmol_arena_t *arena) {
     if (!tok || !arena)           return CMOL_ERR_ARGS;
     if (tok->vocab_size == 0)     return CMOL_ERR_INVALID;
@@ -250,6 +257,16 @@ cmol_err_t cmol_tokenizer_build(cmol_tokenizer_t *tok, cmol_arena_t *arena) {
         }
     }
 
+    if (tok->token_type) {
+        int ns = 0;
+        for (int i = 0; i < V; i++) ns += is_special(tok, i);
+        tok->special_ids =
+            (int32_t *)cmol_arena_alloc_n(arena, (size_t)ns, sizeof(int32_t));
+        if (!tok->special_ids) return CMOL_ERR_OOM;
+        for (int i = 0; i < V; i++)
+            if (is_special(tok, i)) tok->special_ids[tok->n_special++] = i;
+    }
+
     /* ------------------------------------------------------------------
      * 4. decoded_vocab[V] — output form of each token:
      *      <0xNN> byte tokens    → single-byte string  "\xNN"
@@ -269,8 +286,7 @@ cmol_err_t cmol_tokenizer_build(cmol_tokenizer_t *tok, cmol_arena_t *arena) {
          * Control tokens (special markers) are kept as-is.
          * ------------------------------------------------------------------ */
         if (tok->tok_model == CMOL_TOK_GPT2) {
-            int is_ctrl = tok->token_type &&
-                          tok->token_type[i] == CMOL_TOKEN_CONTROL;
+            int is_ctrl = is_special(tok, i);
             if (!is_ctrl) {
                 /* Walk the UTF-8 string, decode each codepoint → byte. */
                 char dbuf[256];
@@ -356,6 +372,185 @@ cmol_err_t cmol_tokenizer_build(cmol_tokenizer_t *tok, cmol_arena_t *arena) {
 /* UTF-8 encoding of ▁ (U+2581 LOWER ONE EIGHTH BLOCK — SP word boundary) */
 static const char SPIECE_PREFIX[4] = "\xe2\x96\x81";  /* 3 bytes + NUL */
 
+/* Longest special token matching verbatim at `p`; returns its ID or -1. */
+static int32_t match_special(const cmol_tokenizer_t *tok, const char *p,
+                             size_t *len) {
+    int32_t best = -1;
+    *len = 0;
+    for (int i = 0; i < tok->n_special; i++) {
+        const char *s = tok->vocab[tok->special_ids[i]];
+        if (*s != *p) continue;
+        size_t sl = strlen(s);
+        if (sl > *len && strncmp(p, s, sl) == 0) {
+            *len = sl;
+            best = tok->special_ids[i];
+        }
+    }
+    return best;
+}
+
+/* Greedy BPE: repeatedly apply the highest-priority merge.  Returns the new
+ * length.  O(w²), so callers pass one word at a time where they can. */
+static int bpe_merge(const cmol_tokenizer_t *tok, int32_t *work, int w) {
+    if (tok->n_merges <= 0 || !tok->merge_result || !tok->msort_idx) return w;
+    while (w > 1) {
+        int     best_pos  = -1;
+        int32_t best_rank = INT32_MAX;
+        for (int i = 0; i < w - 1; i++) {
+            int32_t rank = find_merge_rank(tok, work[i], work[i + 1]);
+            if (rank >= 0 && rank < best_rank) {
+                best_rank = rank;
+                best_pos  = i;
+            }
+        }
+        if (best_pos < 0) break;
+        work[best_pos] = tok->merge_result[best_rank];
+        for (int i = best_pos + 1; i < w - 1; i++) work[i] = work[i + 1];
+        w--;
+    }
+    return w;
+}
+
+/* =========================================================================
+ * Word splitting for byte-level BPE
+ *
+ * Hand-written equivalents of the regexes llama.cpp uses for each
+ * tokenizer.ggml.pre value.  ASCII is exact.  Other scripts use a compact
+ * approximation of the Unicode classes: anything not listed is a letter.
+ * ====================================================================== */
+
+typedef enum { CH_LETTER, CH_NUMBER, CH_SPACE, CH_OTHER } char_class_t;
+
+typedef struct { unsigned int lo, hi; uint8_t cls; } cp_range_t;
+
+static char_class_t cp_class(unsigned int cp) {
+    static const cp_range_t ranges[] = { /* sorted; first match wins */
+        { 0x0085, 0x0085, CH_SPACE  }, { 0x00A0, 0x00A0, CH_SPACE  },
+        { 0x00AA, 0x00AA, CH_LETTER }, { 0x00B2, 0x00B3, CH_NUMBER },
+        { 0x00B5, 0x00B5, CH_LETTER }, { 0x00B9, 0x00B9, CH_NUMBER },
+        { 0x00BA, 0x00BA, CH_LETTER }, { 0x00BC, 0x00BE, CH_NUMBER },
+        { 0x0080, 0x00BF, CH_OTHER  }, { 0x00D7, 0x00D7, CH_OTHER  },
+        { 0x00F7, 0x00F7, CH_OTHER  }, { 0x02C2, 0x02C5, CH_OTHER  },
+        { 0x02D2, 0x02DF, CH_OTHER  }, { 0x0300, 0x036F, CH_OTHER  },
+        { 0x0375, 0x0375, CH_OTHER  }, { 0x037E, 0x037E, CH_OTHER  },
+        { 0x0384, 0x0385, CH_OTHER  }, { 0x0387, 0x0387, CH_OTHER  },
+        { 0x0589, 0x058F, CH_OTHER  }, { 0x0591, 0x05CF, CH_OTHER  },
+        { 0x05F3, 0x061F, CH_OTHER  }, { 0x064B, 0x065F, CH_OTHER  },
+        { 0x0660, 0x0669, CH_NUMBER }, { 0x066A, 0x066D, CH_OTHER  },
+        { 0x06F0, 0x06F9, CH_NUMBER }, { 0x0966, 0x096F, CH_NUMBER },
+        { 0x1680, 0x1680, CH_SPACE  }, { 0x2000, 0x200A, CH_SPACE  },
+        { 0x2028, 0x2029, CH_SPACE  }, { 0x202F, 0x202F, CH_SPACE  },
+        { 0x205F, 0x205F, CH_SPACE  }, { 0x2070, 0x2070, CH_NUMBER },
+        { 0x2071, 0x2071, CH_LETTER }, { 0x2074, 0x2079, CH_NUMBER },
+        { 0x207F, 0x207F, CH_LETTER }, { 0x2080, 0x2089, CH_NUMBER },
+        { 0x2150, 0x2189, CH_NUMBER }, { 0x2460, 0x249B, CH_NUMBER },
+        { 0x2000, 0x2BFF, CH_OTHER  }, { 0x3000, 0x3000, CH_SPACE  },
+        { 0x3001, 0x3004, CH_OTHER  }, { 0x3007, 0x3007, CH_NUMBER },
+        { 0x3008, 0x3020, CH_OTHER  }, { 0x3030, 0x3030, CH_OTHER  },
+        { 0x30FB, 0x30FB, CH_OTHER  }, { 0xE000, 0xF8FF, CH_OTHER  },
+        { 0xFE00, 0xFE6F, CH_OTHER  }, { 0xFF10, 0xFF19, CH_NUMBER },
+        { 0xFF01, 0xFF20, CH_OTHER  }, { 0xFF3B, 0xFF40, CH_OTHER  },
+        { 0xFF5B, 0xFF65, CH_OTHER  }, { 0xFFFC, 0xFFFD, CH_OTHER  },
+        { 0x1F000, 0x1FAFF, CH_OTHER }, { 0xE0000, 0x10FFFF, CH_OTHER },
+    };
+    if (cp < 0x80) {
+        if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) return CH_LETTER;
+        if (cp >= '0' && cp <= '9')                               return CH_NUMBER;
+        if (cp == ' ' || (cp >= 9 && cp <= 13))                   return CH_SPACE;
+        return CH_OTHER;
+    }
+    for (size_t i = 0; i < sizeof ranges / sizeof ranges[0]; i++)
+        if (cp >= ranges[i].lo && cp <= ranges[i].hi)
+            return (char_class_t)ranges[i].cls;
+    return CH_LETTER;
+}
+
+/* Class of the character at *p; advances *p past it (never beyond `end`). */
+static char_class_t next_class(const char **p, const char *end) {
+    const char *s = *p;
+    if (end - s < utf8_seqlen((unsigned char)*s)) { *p = end; return CH_OTHER; }
+    unsigned int cp = utf8_next_cp(&s);
+    *p = s > *p ? s : *p + 1;
+    return cp_class(cp);
+}
+
+/* Skip up to `max` characters of class `cls`. */
+static const char *skip_class(const char *p, const char *end,
+                              char_class_t cls, int max) {
+    while (p < end && max-- > 0) {
+        const char *q = p;
+        if (next_class(&q, end) != cls) break;
+        p = q;
+    }
+    return p;
+}
+
+/* Length of 's 't 're 've 'm 'll 'd at p, or 0. */
+static size_t contraction_len(const char *p, const char *end, int any_case) {
+    static const char *const sfx[] = { "s", "t", "re", "ve", "m", "ll", "d" };
+    if (*p != '\'') return 0;
+    for (size_t i = 0; i < sizeof sfx / sizeof sfx[0]; i++) {
+        size_t l = strlen(sfx[i]), j;
+        if ((size_t)(end - p) < l + 1) continue;
+        for (j = 0; j < l; j++) {
+            char ch = p[1 + j];
+            if (any_case && ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+            if (ch != sfx[i][j]) break;
+        }
+        if (j == l) return l + 1;
+    }
+    return 0;
+}
+
+/* Byte length of the first word in the non-empty range [p, end). */
+static size_t pretok_len(const char *p, const char *end, int pre) {
+    int          gpt2 = pre == CMOL_PRE_GPT2 || pre == CMOL_PRE_SMOLLM;
+    const char  *after = p, *q, *r;
+    char_class_t first = next_class(&after, end);
+    char_class_t second = CH_SPACE;
+    size_t       n;
+
+    if ((n = contraction_len(p, end, !gpt2)) > 0) return n;
+    if (after < end) { q = after; second = next_class(&q, end); }
+
+    if (first == CH_LETTER) return (size_t)(skip_class(p, end, CH_LETTER, INT_MAX) - p);
+    if (first == CH_NUMBER) {
+        int max = pre == CMOL_PRE_GPT2 ? INT_MAX : pre == CMOL_PRE_LLAMA3 ? 3 : 1;
+        return (size_t)(skip_class(p, end, CH_NUMBER, max) - p);
+    }
+    /* One leading character joins the word: a space for GPT-2, any
+     * non-newline symbol or space otherwise. */
+    if (second == CH_LETTER && (gpt2 ? *p == ' ' : *p != '\r' && *p != '\n'))
+        return (size_t)(skip_class(after, end, CH_LETTER, INT_MAX) - p);
+    if (second == CH_NUMBER && *p == ' ' && pre == CMOL_PRE_GPT2)
+        return (size_t)(skip_class(after, end, CH_NUMBER, INT_MAX) - p);
+
+    if (first == CH_OTHER || (*p == ' ' && second == CH_OTHER)) {
+        q = skip_class(first == CH_OTHER ? p : after, end, CH_OTHER, INT_MAX);
+        if (!gpt2) while (q < end && (*q == '\r' || *q == '\n')) q++;
+        return (size_t)(q - p);
+    }
+
+    /* Whitespace run. */
+    q = skip_class(p, end, CH_SPACE, INT_MAX);
+    if (!gpt2) {
+        for (r = q; r > p; r--)
+            if (r[-1] == '\n' || r[-1] == '\r') return (size_t)(r - p);
+    }
+    if (q == end) return (size_t)(q - p);
+    if (pre == CMOL_PRE_SMOLLM) { /* digits were split off first */
+        r = q;
+        if (next_class(&r, end) == CH_NUMBER) return (size_t)(q - p);
+    }
+    /* Leave the last space for the next word. */
+    for (r = p; ; r = after) {
+        after = r;
+        next_class(&after, end);
+        if (after >= q) break;
+    }
+    return r > p ? (size_t)(r - p) : (size_t)(q - p);
+}
+
 int cmol_tokenizer_encode(const cmol_tokenizer_t *tok,
                            const char             *text,
                            int32_t                *out,
@@ -382,8 +577,6 @@ int cmol_tokenizer_encode(const cmol_tokenizer_t *tok,
      *   • Replace each ASCII space with ▁.
      *   • Look up each resulting UTF-8 character in the vocab via
      *     binary search.  On miss, emit one <0xNN> byte token per byte.
-     *
-     * For CMOL_TOK_GPT2: stub — treat like LLAMA for now.
      * ---------------------------------------------------------------- */
     int32_t work[BPE_WORK_MAX];
     int     w = 0;
@@ -415,48 +608,41 @@ int cmol_tokenizer_encode(const cmol_tokenizer_t *tok,
 } while (0)
 
     if (tok->tok_model == CMOL_TOK_GPT2) {
-        /* ----------------------------------------------------------------
-         * GPT-2 byte-level pre-tokenisation:
-         * Iterate byte by byte, convert each to its GPT-2 Unicode char,
-         * encode as UTF-8, and look up as a single-codepoint vocab token.
-         *
-         * Control tokens (e.g. <|im_start|>) are matched verbatim first
-         * and emitted directly, bypassing the byte-level encoding.
-         * ---------------------------------------------------------------- */
+        /* Byte-level BPE: special tokens are matched verbatim; the text between
+         * them is split into words and each word is merged on its own. */
         const char *p = text;
-        while (*p && !overflowed) {
-            /* Greedy longest control-token match at current position. */
-            if (tok->token_type) {
-                int32_t best_id  = -1;
-                size_t  best_len = 0;
-                int     v;
-                for (v = 0; v < tok->vocab_size; v++) {
-                    if (tok->token_type[v] != CMOL_TOKEN_CONTROL) continue;
-                    const char *ts = tok->vocab[v];
-                    size_t tl = strlen(ts);
-                    if (tl > best_len && strncmp(p, ts, tl) == 0) {
-                        best_len = tl;
-                        best_id  = v;
-                    }
-                }
-                if (best_id >= 0) {
-                    if (w < BPE_WORK_MAX) work[w++] = best_id;
-                    else overflowed = 1;
-                    p += best_len;
-                    continue;
-                }
+        while (*p) {
+            size_t  slen;
+            int32_t sid = match_special(tok, p, &slen);
+            if (sid >= 0) {
+                if (n >= out_cap) return CMOL_ERR_TRUNC;
+                out[n++] = sid;
+                p += slen;
+                continue;
             }
-            /* Normal byte: map to GPT-2 Unicode codepoint and look up. */
-            char vtok[5];
-            int vlen = cp_to_utf8(gpt2_byte_to_cp((unsigned char)*p++), vtok);
-            vtok[vlen] = '\0';
-            int32_t id = find_token_id(tok, vtok);
-            if (id < 0) id = tok->unk_id;
-            if (id >= 0) {
-                if (w < BPE_WORK_MAX) work[w++] = (int32_t)id;
-                else overflowed = 1;
+            const char *end = p + 1;
+            while (*end && match_special(tok, end, &slen) < 0) end++;
+
+            while (p < end) {
+                const char *word_end = p + pretok_len(p, end, tok->pre);
+                w = 0;
+                /* Words longer than the buffer are cut: rare, and harmless. */
+                for (; p < word_end && w < BPE_WORK_MAX; p++) {
+                    char vtok[5];
+                    int  vlen = cp_to_utf8(gpt2_byte_to_cp((unsigned char)*p), vtok);
+                    vtok[vlen] = '\0';
+                    int32_t id = find_token_id(tok, vtok);
+                    if (id < 0) id = tok->unk_id;
+                    if (id >= 0) work[w++] = id;
+                }
+                w = bpe_merge(tok, work, w);
+                for (int i = 0; i < w; i++) {
+                    if (n >= out_cap) return CMOL_ERR_TRUNC;
+                    out[n++] = work[i];
+                }
             }
         }
+        return n;
     } else {
         /* ----------------------------------------------------------------
          * SentencePiece / Llama-style pre-tokenisation:
@@ -474,27 +660,14 @@ int cmol_tokenizer_encode(const cmol_tokenizer_t *tok,
 
         while (*p && !overflowed) {
             /* Try control-token match (greedy longest) at current position. */
-            if (tok->token_type) {
-                int32_t best_id  = -1;
-                size_t  best_len = 0;
-                int     v;
-                for (v = 0; v < tok->vocab_size; v++) {
-                    if (tok->token_type[v] != CMOL_TOKEN_CONTROL) continue;
-                    const char *ts = tok->vocab[v];
-                    size_t tl = strlen(ts);
-                    if (tl > best_len && strncmp(p, ts, tl) == 0) {
-                        best_len = tl;
-                        best_id  = v;
-                    }
-                }
-                if (best_id >= 0) {
-                    /* Control token matched — emit directly, reset ▁ state */
-                    if (w < BPE_WORK_MAX) work[w++] = best_id;
-                    else overflowed = 1;
-                    p += best_len;
-                    prefix_done = 0; /* next real text needs a fresh ▁ prefix */
-                    continue;
-                }
+            size_t  slen;
+            int32_t sid = match_special(tok, p, &slen);
+            if (sid >= 0) {
+                if (w < BPE_WORK_MAX) work[w++] = sid;
+                else overflowed = 1;
+                p += slen;
+                prefix_done = 0; /* next real text needs a fresh ▁ prefix */
+                continue;
             }
 
             /* Normal character: inject ▁ prefix on first character of segment */
@@ -517,33 +690,7 @@ int cmol_tokenizer_encode(const cmol_tokenizer_t *tok,
 
 #undef EMIT_CHAR
 
-    /* ----------------------------------------------------------------
-     * BPE merge loop
-     *
-     * Greedy O(w²) scan: find the adjacent pair with the lowest merge
-     * rank (highest priority), apply it, repeat until no merges remain.
-     * ---------------------------------------------------------------- */
-    if (tok->n_merges > 0 && tok->merge_result && tok->msort_idx) {
-        while (w > 1) {
-            int     best_pos  = -1;
-            int32_t best_rank = INT32_MAX;
-
-            for (int i = 0; i < w - 1; i++) {
-                int32_t rank = find_merge_rank(tok, work[i], work[i + 1]);
-                if (rank >= 0 && rank < best_rank) {
-                    best_rank = rank;
-                    best_pos  = i;
-                }
-            }
-            if (best_pos < 0) break; /* no mergeable pair remains */
-
-            /* Replace pair with the merged token, shift array left. */
-            work[best_pos] = tok->merge_result[best_rank];
-            for (int i = best_pos + 1; i < w - 1; i++)
-                work[i] = work[i + 1];
-            w--;
-        }
-    }
+    w = bpe_merge(tok, work, w);
 
     /* ----------------------------------------------------------------
      * Write merged tokens to `out`.

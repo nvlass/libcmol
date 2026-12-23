@@ -46,7 +46,7 @@ cmol_err_t cmol_gguf_peek(const char     *path,
 /*
  * cmol_gguf_check_supported — reject models the forward pass would run
  * incorrectly: unknown architecture, unsupported tensor types, RoPE scaling,
- * a head size other than d_model/n_heads, or any tensor we would not use
+ * partial RoPE, or any tensor we would not use
  * (e.g. bias terms, rope_freqs, extra norms, experts).
  * Returns CMOL_OK or CMOL_ERR_UNSUPPORTED.
  */

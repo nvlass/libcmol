@@ -146,11 +146,13 @@ HF_SMOL2_135M_REPO = bartowski/SmolLM2-135M-Instruct-GGUF
 HF_SMOL2_360M_REPO = bartowski/SmolLM2-360M-Instruct-GGUF
 HF_SMOL2_1B7_REPO  = bartowski/SmolLM2-1.7B-Instruct-GGUF
 HF_SMOL3_3B_REPO  = bartowski/HuggingFaceTB_SmolLM3-3B-GGUF
+HF_QWEN3_06B_REPO = bartowski/Qwen_Qwen3-0.6B-GGUF
 
 HF_SMOL2_135M_FILE = SmolLM2-135M-Instruct-$(QUANT).gguf
 HF_SMOL2_360M_FILE = SmolLM2-360M-Instruct-$(QUANT).gguf
 HF_SMOL2_1B7_FILE  = SmolLM2-1.7B-Instruct-$(QUANT).gguf
 HF_SMOL3_3B_FILE  = HuggingFaceTB_SmolLM3-3B-$(QUANT).gguf
+HF_QWEN3_06B_FILE = Qwen_Qwen3-0.6B-$(QUANT).gguf
 
 # Base CDN URL (hf-mirror works without login for public models)
 HF_BASE = https://huggingface.co
@@ -176,7 +178,7 @@ define fetch_gguf
 	fi
 endef
 
-.PHONY: fetch-smol2-135m fetch-smol2-360m fetch-smol2-1.7b fetch-smol3-3b
+.PHONY: fetch-smol2-135m fetch-smol2-360m fetch-smol2-1.7b fetch-smol3-3b fetch-qwen3-0.6b
 
 fetch-smol2-135m:
 	$(call fetch_gguf,$(HF_SMOL2_135M_REPO),$(HF_SMOL2_135M_FILE))
@@ -194,6 +196,10 @@ fetch-smol2-1.7b:
 fetch-smol3-3b:
 	$(call fetch_gguf,$(HF_SMOL3_3B_REPO),$(HF_SMOL3_3B_FILE))
 	@echo "  OK    models/$(HF_SMOL3_3B_FILE)"
+
+fetch-qwen3-0.6b:
+	$(call fetch_gguf,$(HF_QWEN3_06B_REPO),$(HF_QWEN3_06B_FILE))
+	@echo "  OK    models/$(HF_QWEN3_06B_FILE)"
 
 # ── directories ───────────────────────────────────────────────────────────
 $(BUILD) $(BUILD_TESTS) $(BUILD_EX):

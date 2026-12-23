@@ -467,7 +467,7 @@ typedef struct {
     int     n_heads;               /* query heads                         */
     int     n_kv_heads;            /* key/value heads (< n_heads for GQA) */
     int     d_model;               /* embedding dimension                 */
-    int     d_head;                /* d_model / n_heads                   */
+    int     d_head;                /* attention.key_length, or d_model / n_heads */
     int     d_ffn;                 /* feed-forward inner dimension        */
     int     vocab_size;
     int     model_max_ctx;         /* max context as reported in the GGUF */
@@ -487,8 +487,16 @@ typedef struct {
      * Phase 5 will implement the actual YARN computation.               */
     int     yarn_factor_x100;      /* factor * 100, e.g. 200 for 2.0     */
 
-    /* attention.key_length if present, else 0.  Must equal d_head.      */
-    int     key_length;
+    int     rope_dim;              /* rope.dimension_count, 0 if absent.
+                                    * Must equal d_head.                  */
+    int     rope_split;            /* RoPE pairs (i, i+d_head/2) instead of
+                                    * (2i, 2i+1); implied by the arch     */
+
+    /* Metadata sizes from cmol_gguf_peek(), used to size the arena.      */
+    int     n_vocab_entries;
+    int     n_merge_entries;
+    size_t  vocab_bytes;           /* tokenizer.ggml.tokens as stored     */
+    size_t  meta_bytes;            /* whole key/value section             */
 
     /* Architecture string from general.architecture, e.g. "llama".     */
     char    arch[32];
@@ -503,12 +511,19 @@ typedef enum {
     CMOL_TOKEN_NORMAL  = 1,
     CMOL_TOKEN_UNKNOWN = 2,
     CMOL_TOKEN_CONTROL = 3,
+    CMOL_TOKEN_USER_DEFINED = 4,  /* e.g. <think>, <tool_call> in Qwen3 */
     CMOL_TOKEN_BYTE    = 6,
 } cmol_token_type_t;
 
 /* Tokenizer pre-tokenization model (from tokenizer.ggml.model) */
 #define CMOL_TOK_LLAMA  0   /* SentencePiece BPE ("llama") — default       */
 #define CMOL_TOK_GPT2   1   /* Byte-level GPT-2 BPE ("gpt2", "qwen2", …)  */
+
+/* Word-splitting rule applied before byte-level BPE (tokenizer.ggml.pre) */
+#define CMOL_PRE_LLAMA3 0   /* llama-bpe, falcon3, smaug-bpe — default     */
+#define CMOL_PRE_QWEN2  1   /* as LLAMA3, but digits are split singly      */
+#define CMOL_PRE_GPT2   2
+#define CMOL_PRE_SMOLLM 3   /* as GPT2, but digits are split singly        */
 
 typedef struct {
     /* ── raw data from GGUF parse (set by gguf.c) ──────────────────── */
@@ -517,6 +532,7 @@ typedef struct {
     uint8_t           *token_type;   /* [vocab_size] cmol_token_type_t     */
     int                vocab_size;
     int                tok_model;    /* CMOL_TOK_LLAMA or CMOL_TOK_GPT2   */
+    int                pre;          /* CMOL_PRE_*, for CMOL_TOK_GPT2     */
 
     /* BPE merge rules (index = priority; 0 = highest).
      * merge_left[i] + merge_right[i] → some result token.
@@ -533,6 +549,8 @@ typedef struct {
     /* ── built by cmol_tokenizer_build() (set by tokenizer.c) ──────── */
     const char       **decoded_vocab;   /* [vocab_size] ▁→space, <0xNN>→byte */
     int32_t           *vocab_sort_idx;  /* [vocab_size] sorted for str→ID lookup */
+    int32_t           *special_ids;     /* [n_special] tokens matched verbatim  */
+    int                n_special;
     int32_t           *merge_result;    /* [n_merges]   result token for merge i */
     int32_t           *msort_idx;       /* [n_merges]   sorted for pair→rank lookup */
 } cmol_tokenizer_t;
@@ -714,7 +732,7 @@ cmol_err_t cmol_gguf_peek(const char     *path,
 /*
  * cmol_gguf_check_supported — reject models the forward pass would run
  * incorrectly: unknown architecture, unsupported tensor types, RoPE scaling,
- * a head size other than d_model/n_heads, or any tensor we would not use
+ * partial RoPE, or any tensor we would not use
  * (e.g. bias terms, rope_freqs, extra norms, experts).
  * Returns CMOL_OK or CMOL_ERR_UNSUPPORTED.
  */
@@ -868,7 +886,7 @@ void cmol_matmul_neon_dotprod(float *out, const void *a, const float *b,
  *   6. Output projection (attn_output.weight) into `out`
  *
  * Buffer sizes (in floats):
- *   q       [hp->d_model]                  = n_heads * d_head
+ *   q       [hp->n_heads * hp->d_head]     (d_model for most models)
  *   k_buf   [hp->n_kv_heads * hp->d_head]
  *   v_buf   [hp->n_kv_heads * hp->d_head]
  *   scores  [kvcache->max_tokens]
@@ -879,7 +897,7 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
                         int                   layer,
                         int                   pos,
                         const float          *xnorm,  /* [d_model] RMSNorm'd */
-                        float                *q,      /* [d_model] scratch   */
+                        float                *q,      /* [heads*d_head] scratch */
                         float                *k_buf,  /* [kv_dim]  scratch   */
                         float                *v_buf,  /* [kv_dim]  scratch   */
                         float                *scores, /* [max_ctx] scratch   */
@@ -930,6 +948,9 @@ cmol_err_t cmol_model_prefill(const cmol_model_t  *model,
                               int32_t              token,
                               int                  pos);
 
+/* Floats needed in session->scratch (layout: see model.c). */
+size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx);
+
 /* ---- Primitive ops exposed for unit testing --------------------------- */
 
 /* in-place RMSNorm: out[i] = x[i] / rms(x) * w[i] */
@@ -940,6 +961,11 @@ void cmol_rms_norm(const float *x, const float *w, float *out,
 void cmol_rope_apply(float *q, float *k,
                      int pos, int n_heads, int n_kv_heads,
                      int head_dim, float freq_base);
+
+/* as cmol_rope_apply, but pairs (i, i + head_dim/2) — Qwen style */
+void cmol_rope_apply_split(float *q, float *k,
+                           int pos, int n_heads, int n_kv_heads,
+                           int head_dim, float freq_base);
 
 /* SwiGLU: out[i] = silu(gate[i]) * up[i]  where silu(x) = x * sigmoid(x) */
 void cmol_swiglu(const float *gate, const float *up, float *out, int n);
@@ -1283,6 +1309,7 @@ static const uint8_t GV_WIDTH[] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
 #define SUFFIX_VOCAB_SIZE   "vocab_size"
 #define SUFFIX_NO_ROPE      "attention.no_rope_layer_interval"
 #define SUFFIX_KEY_LENGTH   "attention.key_length"
+#define SUFFIX_ROPE_DIM     "rope.dimension_count"
 #define SUFFIX_ROPE_SCALING "rope.scaling.type"   /* YARN etc. — Phase 5 */
 
 /* Non-prefixed keys */
@@ -1292,6 +1319,7 @@ static const uint8_t GV_WIDTH[] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
 #define K_TOK_TYPES   "tokenizer.ggml.token_type"
 #define K_TOK_MERGES  "tokenizer.ggml.merges"
 #define K_TOK_MODEL   "tokenizer.ggml.model"
+#define K_TOK_PRE     "tokenizer.ggml.pre"
 #define K_TOK_BOS     "tokenizer.ggml.bos_token_id"
 #define K_TOK_EOS     "tokenizer.ggml.eos_token_id"
 #define K_TOK_UNK     "tokenizer.ggml.unknown_token_id"
@@ -1548,7 +1576,8 @@ static cmol_err_t read_kv(gcur_t *c, cmol_arena_t *a, char *arch,
         else if (kmatch(key, arch, SUFFIX_KV_HEADS))  hp->n_kv_heads            = (int)v;
         else if (kmatch(key, arch, SUFFIX_VOCAB_SIZE))hp->vocab_size            = (int)v;
         else if (kmatch(key, arch, SUFFIX_NO_ROPE))   hp->no_rope_layer_interval= (int)v;
-        else if (kmatch(key, arch, SUFFIX_KEY_LENGTH))hp->key_length            = (int)v;
+        else if (kmatch(key, arch, SUFFIX_KEY_LENGTH))hp->d_head                = (int)v;
+        else if (kmatch(key, arch, SUFFIX_ROPE_DIM))  hp->rope_dim              = (int)v;
         else if (!strcmp(key, K_TOK_BOS))             tok->bos_id               = (int32_t)v;
         else if (!strcmp(key, K_TOK_EOS))             tok->eos_id               = (int32_t)v;
         else if (!strcmp(key, K_TOK_UNK))             tok->unk_id               = (int32_t)v;
@@ -1601,6 +1630,15 @@ static cmol_err_t read_kv(gcur_t *c, cmol_arena_t *a, char *arch,
         return c->err ? CMOL_ERR_INVALID : CMOL_OK;
     }
 
+    if (vtype == GV_STRING && !strcmp(key, K_TOK_PRE)) {
+        const char *s = gcur_str(c, a);
+        if (s) tok->pre = !strcmp(s, "qwen2")  ? CMOL_PRE_QWEN2
+                        : !strcmp(s, "smollm") ? CMOL_PRE_SMOLLM
+                        : !strcmp(s, "gpt-2")  ? CMOL_PRE_GPT2
+                                               : CMOL_PRE_LLAMA3;
+        return c->err ? CMOL_ERR_INVALID : CMOL_OK;
+    }
+
     /* ---- YARN / rope scaling (Phase 5) — log intent, skip for now --- */
     if (vtype == GV_STRING && kmatch(key, arch, SUFFIX_ROPE_SCALING)) {
         const char *s = gcur_str(c, a);
@@ -1619,7 +1657,8 @@ static cmol_err_t read_kv(gcur_t *c, cmol_arena_t *a, char *arch,
  * ====================================================================== */
 
 static int arch_supported(const char *arch) {
-    return !strcmp(arch, "llama") || !strcmp(arch, "smollm3");
+    return !strcmp(arch, "llama") || !strcmp(arch, "smollm3")
+        || !strcmp(arch, "qwen3");
 }
 
 /* Settings implied by the architecture but absent from the file.
@@ -1627,6 +1666,7 @@ static int arch_supported(const char *arch) {
 static void arch_defaults(cmol_hparams_t *hp) {
     if (!strcmp(hp->arch, "smollm3") && hp->no_rope_layer_interval == 0)
         hp->no_rope_layer_interval = 4;
+    hp->rope_split = !strcmp(hp->arch, "qwen3");
 }
 
 static int tensor_name_known(const char *name) {
@@ -1673,8 +1713,7 @@ cmol_err_t cmol_gguf_check_supported(const cmol_hparams_t *hp,
     int i;
     if (!arch_supported(hp->arch))                        return CMOL_ERR_UNSUPPORTED;
     if (hp->yarn_factor_x100 != 0)                        return CMOL_ERR_UNSUPPORTED;
-    if (hp->key_length != 0 && hp->key_length != hp->d_head)
-        return CMOL_ERR_UNSUPPORTED;
+    if (hp->rope_dim != 0 && hp->rope_dim != hp->d_head)  return CMOL_ERR_UNSUPPORTED;
     for (i = 0; i < n; i++) {
         if (tensor_nbytes(tensors[i].dtype, 256) == 0)    return CMOL_ERR_UNSUPPORTED;
         if (!tensor_name_known(tensors[i].name))          return CMOL_ERR_UNSUPPORTED;
@@ -1756,7 +1795,8 @@ cmol_err_t cmol_gguf_parse(const cmol_mmap_t *mmap,
 
     arch_defaults(hp);
     if (hp->n_kv_heads == 0)  hp->n_kv_heads = hp->n_heads;
-    if (hp->n_heads > 0)      hp->d_head     = hp->d_model / hp->n_heads;
+    if (hp->d_head == 0 && hp->n_heads > 0)
+        hp->d_head = hp->d_model / hp->n_heads;
     if (hp->vocab_size == 0)  hp->vocab_size  = tok->vocab_size;
     if (tok->vocab_size == 0) tok->vocab_size  = hp->vocab_size;
 
@@ -1880,10 +1920,23 @@ cmol_err_t cmol_gguf_peek(const char     *path,
             else if (kmatch(key, arch, SUFFIX_KV_HEADS))   hp.n_kv_heads             = (int)v;
             else if (kmatch(key, arch, SUFFIX_VOCAB_SIZE)) hp.vocab_size             = (int)v;
             else if (kmatch(key, arch, SUFFIX_NO_ROPE))    hp.no_rope_layer_interval = (int)v;
+            else if (kmatch(key, arch, SUFFIX_KEY_LENGTH)) hp.d_head                 = (int)v;
         } else if (have_key && vtype == GV_FLOAT32) {
             float v = gcur_f32(&c);
             if      (kmatch(key, arch, SUFFIX_ROPE_BASE))  hp.rope_freq_base = v;
             else if (kmatch(key, arch, SUFFIX_RMS_EPS))    hp.rms_norm_eps   = v;
+        } else if (have_key && vtype == GV_ARRAY &&
+                   (!strcmp(key, K_TOK_TOKENS) || !strcmp(key, K_TOK_MERGES))) {
+            size_t    start = c.pos;
+            gv_type_t et    = (gv_type_t)gcur_u32(&c);
+            uint64_t  count = gcur_u64(&c);
+            for (uint64_t j = 0; j < count && !c.err; j++) skip_scalar(&c, et);
+            if (!strcmp(key, K_TOK_TOKENS)) {
+                hp.n_vocab_entries = (int)count;
+                hp.vocab_bytes     = c.pos - start;
+            } else {
+                hp.n_merge_entries = (int)count;
+            }
         } else {
             skip_value(&c, vtype);
         }
@@ -1894,7 +1947,10 @@ cmol_err_t cmol_gguf_peek(const char     *path,
     } else if (!c.err) {
         arch_defaults(&hp);
         if (hp.n_kv_heads == 0) hp.n_kv_heads = hp.n_heads;
-        if (hp.n_heads > 0)     hp.d_head     = hp.d_model / hp.n_heads;
+        if (hp.d_head == 0 && hp.n_heads > 0)
+            hp.d_head = hp.d_model / hp.n_heads;
+        if (hp.vocab_size == 0) hp.vocab_size = hp.n_vocab_entries;
+        hp.meta_bytes = c.pos;
         *hp_out        = hp;
         *n_tensors_out = (size_t)n_tensors;
         err = CMOL_OK;
@@ -1907,12 +1963,11 @@ done:
 
 /* ===== src/tokenizer.c ===== */
 /*
- * tokenizer.c — BPE tokenizer (SentencePiece variant for SmolLM2/3)
+ * tokenizer.c — BPE tokenizer
  * Included by src/cmol.c (unity build); do not compile standalone.
  *
- * Supports CMOL_TOK_LLAMA (SentencePiece-style BPE), used by SmolLM2 and
- * SmolLM3.  CMOL_TOK_GPT2 (byte-level GPT-2 BPE) is stubbed for Phase 3
- * and will be fully implemented if needed for future model variants.
+ * Supports byte-level BPE (tokenizer.ggml.model = "gpt2": SmolLM2/3, Qwen3)
+ * and SentencePiece-style BPE ("llama").
  *
  * Algorithm summary:
  *   1. Pre-tokenize: inject ▁ dummy prefix; replace ' ' with ▁; look up
@@ -2092,6 +2147,14 @@ static unsigned char gpt2_cp_to_byte(unsigned int cp) {
  * cmol_tokenizer_build
  * ====================================================================== */
 
+/* Tokens written verbatim in prompts, never produced by merging. */
+static int is_special(const cmol_tokenizer_t *tok, int id) {
+    return tok->token_type &&
+           (tok->token_type[id] == CMOL_TOKEN_CONTROL ||
+            tok->token_type[id] == CMOL_TOKEN_USER_DEFINED) &&
+           tok->vocab[id][0] != '\0';
+}
+
 cmol_err_t cmol_tokenizer_build(cmol_tokenizer_t *tok, cmol_arena_t *arena) {
     if (!tok || !arena)           return CMOL_ERR_ARGS;
     if (tok->vocab_size == 0)     return CMOL_ERR_INVALID;
@@ -2156,6 +2219,16 @@ cmol_err_t cmol_tokenizer_build(cmol_tokenizer_t *tok, cmol_arena_t *arena) {
         }
     }
 
+    if (tok->token_type) {
+        int ns = 0;
+        for (int i = 0; i < V; i++) ns += is_special(tok, i);
+        tok->special_ids =
+            (int32_t *)cmol_arena_alloc_n(arena, (size_t)ns, sizeof(int32_t));
+        if (!tok->special_ids) return CMOL_ERR_OOM;
+        for (int i = 0; i < V; i++)
+            if (is_special(tok, i)) tok->special_ids[tok->n_special++] = i;
+    }
+
     /* ------------------------------------------------------------------
      * 4. decoded_vocab[V] — output form of each token:
      *      <0xNN> byte tokens    → single-byte string  "\xNN"
@@ -2175,8 +2248,7 @@ cmol_err_t cmol_tokenizer_build(cmol_tokenizer_t *tok, cmol_arena_t *arena) {
          * Control tokens (special markers) are kept as-is.
          * ------------------------------------------------------------------ */
         if (tok->tok_model == CMOL_TOK_GPT2) {
-            int is_ctrl = tok->token_type &&
-                          tok->token_type[i] == CMOL_TOKEN_CONTROL;
+            int is_ctrl = is_special(tok, i);
             if (!is_ctrl) {
                 /* Walk the UTF-8 string, decode each codepoint → byte. */
                 char dbuf[256];
@@ -2262,6 +2334,185 @@ cmol_err_t cmol_tokenizer_build(cmol_tokenizer_t *tok, cmol_arena_t *arena) {
 /* UTF-8 encoding of ▁ (U+2581 LOWER ONE EIGHTH BLOCK — SP word boundary) */
 static const char SPIECE_PREFIX[4] = "\xe2\x96\x81";  /* 3 bytes + NUL */
 
+/* Longest special token matching verbatim at `p`; returns its ID or -1. */
+static int32_t match_special(const cmol_tokenizer_t *tok, const char *p,
+                             size_t *len) {
+    int32_t best = -1;
+    *len = 0;
+    for (int i = 0; i < tok->n_special; i++) {
+        const char *s = tok->vocab[tok->special_ids[i]];
+        if (*s != *p) continue;
+        size_t sl = strlen(s);
+        if (sl > *len && strncmp(p, s, sl) == 0) {
+            *len = sl;
+            best = tok->special_ids[i];
+        }
+    }
+    return best;
+}
+
+/* Greedy BPE: repeatedly apply the highest-priority merge.  Returns the new
+ * length.  O(w²), so callers pass one word at a time where they can. */
+static int bpe_merge(const cmol_tokenizer_t *tok, int32_t *work, int w) {
+    if (tok->n_merges <= 0 || !tok->merge_result || !tok->msort_idx) return w;
+    while (w > 1) {
+        int     best_pos  = -1;
+        int32_t best_rank = INT32_MAX;
+        for (int i = 0; i < w - 1; i++) {
+            int32_t rank = find_merge_rank(tok, work[i], work[i + 1]);
+            if (rank >= 0 && rank < best_rank) {
+                best_rank = rank;
+                best_pos  = i;
+            }
+        }
+        if (best_pos < 0) break;
+        work[best_pos] = tok->merge_result[best_rank];
+        for (int i = best_pos + 1; i < w - 1; i++) work[i] = work[i + 1];
+        w--;
+    }
+    return w;
+}
+
+/* =========================================================================
+ * Word splitting for byte-level BPE
+ *
+ * Hand-written equivalents of the regexes llama.cpp uses for each
+ * tokenizer.ggml.pre value.  ASCII is exact.  Other scripts use a compact
+ * approximation of the Unicode classes: anything not listed is a letter.
+ * ====================================================================== */
+
+typedef enum { CH_LETTER, CH_NUMBER, CH_SPACE, CH_OTHER } char_class_t;
+
+typedef struct { unsigned int lo, hi; uint8_t cls; } cp_range_t;
+
+static char_class_t cp_class(unsigned int cp) {
+    static const cp_range_t ranges[] = { /* sorted; first match wins */
+        { 0x0085, 0x0085, CH_SPACE  }, { 0x00A0, 0x00A0, CH_SPACE  },
+        { 0x00AA, 0x00AA, CH_LETTER }, { 0x00B2, 0x00B3, CH_NUMBER },
+        { 0x00B5, 0x00B5, CH_LETTER }, { 0x00B9, 0x00B9, CH_NUMBER },
+        { 0x00BA, 0x00BA, CH_LETTER }, { 0x00BC, 0x00BE, CH_NUMBER },
+        { 0x0080, 0x00BF, CH_OTHER  }, { 0x00D7, 0x00D7, CH_OTHER  },
+        { 0x00F7, 0x00F7, CH_OTHER  }, { 0x02C2, 0x02C5, CH_OTHER  },
+        { 0x02D2, 0x02DF, CH_OTHER  }, { 0x0300, 0x036F, CH_OTHER  },
+        { 0x0375, 0x0375, CH_OTHER  }, { 0x037E, 0x037E, CH_OTHER  },
+        { 0x0384, 0x0385, CH_OTHER  }, { 0x0387, 0x0387, CH_OTHER  },
+        { 0x0589, 0x058F, CH_OTHER  }, { 0x0591, 0x05CF, CH_OTHER  },
+        { 0x05F3, 0x061F, CH_OTHER  }, { 0x064B, 0x065F, CH_OTHER  },
+        { 0x0660, 0x0669, CH_NUMBER }, { 0x066A, 0x066D, CH_OTHER  },
+        { 0x06F0, 0x06F9, CH_NUMBER }, { 0x0966, 0x096F, CH_NUMBER },
+        { 0x1680, 0x1680, CH_SPACE  }, { 0x2000, 0x200A, CH_SPACE  },
+        { 0x2028, 0x2029, CH_SPACE  }, { 0x202F, 0x202F, CH_SPACE  },
+        { 0x205F, 0x205F, CH_SPACE  }, { 0x2070, 0x2070, CH_NUMBER },
+        { 0x2071, 0x2071, CH_LETTER }, { 0x2074, 0x2079, CH_NUMBER },
+        { 0x207F, 0x207F, CH_LETTER }, { 0x2080, 0x2089, CH_NUMBER },
+        { 0x2150, 0x2189, CH_NUMBER }, { 0x2460, 0x249B, CH_NUMBER },
+        { 0x2000, 0x2BFF, CH_OTHER  }, { 0x3000, 0x3000, CH_SPACE  },
+        { 0x3001, 0x3004, CH_OTHER  }, { 0x3007, 0x3007, CH_NUMBER },
+        { 0x3008, 0x3020, CH_OTHER  }, { 0x3030, 0x3030, CH_OTHER  },
+        { 0x30FB, 0x30FB, CH_OTHER  }, { 0xE000, 0xF8FF, CH_OTHER  },
+        { 0xFE00, 0xFE6F, CH_OTHER  }, { 0xFF10, 0xFF19, CH_NUMBER },
+        { 0xFF01, 0xFF20, CH_OTHER  }, { 0xFF3B, 0xFF40, CH_OTHER  },
+        { 0xFF5B, 0xFF65, CH_OTHER  }, { 0xFFFC, 0xFFFD, CH_OTHER  },
+        { 0x1F000, 0x1FAFF, CH_OTHER }, { 0xE0000, 0x10FFFF, CH_OTHER },
+    };
+    if (cp < 0x80) {
+        if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) return CH_LETTER;
+        if (cp >= '0' && cp <= '9')                               return CH_NUMBER;
+        if (cp == ' ' || (cp >= 9 && cp <= 13))                   return CH_SPACE;
+        return CH_OTHER;
+    }
+    for (size_t i = 0; i < sizeof ranges / sizeof ranges[0]; i++)
+        if (cp >= ranges[i].lo && cp <= ranges[i].hi)
+            return (char_class_t)ranges[i].cls;
+    return CH_LETTER;
+}
+
+/* Class of the character at *p; advances *p past it (never beyond `end`). */
+static char_class_t next_class(const char **p, const char *end) {
+    const char *s = *p;
+    if (end - s < utf8_seqlen((unsigned char)*s)) { *p = end; return CH_OTHER; }
+    unsigned int cp = utf8_next_cp(&s);
+    *p = s > *p ? s : *p + 1;
+    return cp_class(cp);
+}
+
+/* Skip up to `max` characters of class `cls`. */
+static const char *skip_class(const char *p, const char *end,
+                              char_class_t cls, int max) {
+    while (p < end && max-- > 0) {
+        const char *q = p;
+        if (next_class(&q, end) != cls) break;
+        p = q;
+    }
+    return p;
+}
+
+/* Length of 's 't 're 've 'm 'll 'd at p, or 0. */
+static size_t contraction_len(const char *p, const char *end, int any_case) {
+    static const char *const sfx[] = { "s", "t", "re", "ve", "m", "ll", "d" };
+    if (*p != '\'') return 0;
+    for (size_t i = 0; i < sizeof sfx / sizeof sfx[0]; i++) {
+        size_t l = strlen(sfx[i]), j;
+        if ((size_t)(end - p) < l + 1) continue;
+        for (j = 0; j < l; j++) {
+            char ch = p[1 + j];
+            if (any_case && ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+            if (ch != sfx[i][j]) break;
+        }
+        if (j == l) return l + 1;
+    }
+    return 0;
+}
+
+/* Byte length of the first word in the non-empty range [p, end). */
+static size_t pretok_len(const char *p, const char *end, int pre) {
+    int          gpt2 = pre == CMOL_PRE_GPT2 || pre == CMOL_PRE_SMOLLM;
+    const char  *after = p, *q, *r;
+    char_class_t first = next_class(&after, end);
+    char_class_t second = CH_SPACE;
+    size_t       n;
+
+    if ((n = contraction_len(p, end, !gpt2)) > 0) return n;
+    if (after < end) { q = after; second = next_class(&q, end); }
+
+    if (first == CH_LETTER) return (size_t)(skip_class(p, end, CH_LETTER, INT_MAX) - p);
+    if (first == CH_NUMBER) {
+        int max = pre == CMOL_PRE_GPT2 ? INT_MAX : pre == CMOL_PRE_LLAMA3 ? 3 : 1;
+        return (size_t)(skip_class(p, end, CH_NUMBER, max) - p);
+    }
+    /* One leading character joins the word: a space for GPT-2, any
+     * non-newline symbol or space otherwise. */
+    if (second == CH_LETTER && (gpt2 ? *p == ' ' : *p != '\r' && *p != '\n'))
+        return (size_t)(skip_class(after, end, CH_LETTER, INT_MAX) - p);
+    if (second == CH_NUMBER && *p == ' ' && pre == CMOL_PRE_GPT2)
+        return (size_t)(skip_class(after, end, CH_NUMBER, INT_MAX) - p);
+
+    if (first == CH_OTHER || (*p == ' ' && second == CH_OTHER)) {
+        q = skip_class(first == CH_OTHER ? p : after, end, CH_OTHER, INT_MAX);
+        if (!gpt2) while (q < end && (*q == '\r' || *q == '\n')) q++;
+        return (size_t)(q - p);
+    }
+
+    /* Whitespace run. */
+    q = skip_class(p, end, CH_SPACE, INT_MAX);
+    if (!gpt2) {
+        for (r = q; r > p; r--)
+            if (r[-1] == '\n' || r[-1] == '\r') return (size_t)(r - p);
+    }
+    if (q == end) return (size_t)(q - p);
+    if (pre == CMOL_PRE_SMOLLM) { /* digits were split off first */
+        r = q;
+        if (next_class(&r, end) == CH_NUMBER) return (size_t)(q - p);
+    }
+    /* Leave the last space for the next word. */
+    for (r = p; ; r = after) {
+        after = r;
+        next_class(&after, end);
+        if (after >= q) break;
+    }
+    return r > p ? (size_t)(r - p) : (size_t)(q - p);
+}
+
 int cmol_tokenizer_encode(const cmol_tokenizer_t *tok,
                            const char             *text,
                            int32_t                *out,
@@ -2288,8 +2539,6 @@ int cmol_tokenizer_encode(const cmol_tokenizer_t *tok,
      *   • Replace each ASCII space with ▁.
      *   • Look up each resulting UTF-8 character in the vocab via
      *     binary search.  On miss, emit one <0xNN> byte token per byte.
-     *
-     * For CMOL_TOK_GPT2: stub — treat like LLAMA for now.
      * ---------------------------------------------------------------- */
     int32_t work[BPE_WORK_MAX];
     int     w = 0;
@@ -2321,48 +2570,41 @@ int cmol_tokenizer_encode(const cmol_tokenizer_t *tok,
 } while (0)
 
     if (tok->tok_model == CMOL_TOK_GPT2) {
-        /* ----------------------------------------------------------------
-         * GPT-2 byte-level pre-tokenisation:
-         * Iterate byte by byte, convert each to its GPT-2 Unicode char,
-         * encode as UTF-8, and look up as a single-codepoint vocab token.
-         *
-         * Control tokens (e.g. <|im_start|>) are matched verbatim first
-         * and emitted directly, bypassing the byte-level encoding.
-         * ---------------------------------------------------------------- */
+        /* Byte-level BPE: special tokens are matched verbatim; the text between
+         * them is split into words and each word is merged on its own. */
         const char *p = text;
-        while (*p && !overflowed) {
-            /* Greedy longest control-token match at current position. */
-            if (tok->token_type) {
-                int32_t best_id  = -1;
-                size_t  best_len = 0;
-                int     v;
-                for (v = 0; v < tok->vocab_size; v++) {
-                    if (tok->token_type[v] != CMOL_TOKEN_CONTROL) continue;
-                    const char *ts = tok->vocab[v];
-                    size_t tl = strlen(ts);
-                    if (tl > best_len && strncmp(p, ts, tl) == 0) {
-                        best_len = tl;
-                        best_id  = v;
-                    }
-                }
-                if (best_id >= 0) {
-                    if (w < BPE_WORK_MAX) work[w++] = best_id;
-                    else overflowed = 1;
-                    p += best_len;
-                    continue;
-                }
+        while (*p) {
+            size_t  slen;
+            int32_t sid = match_special(tok, p, &slen);
+            if (sid >= 0) {
+                if (n >= out_cap) return CMOL_ERR_TRUNC;
+                out[n++] = sid;
+                p += slen;
+                continue;
             }
-            /* Normal byte: map to GPT-2 Unicode codepoint and look up. */
-            char vtok[5];
-            int vlen = cp_to_utf8(gpt2_byte_to_cp((unsigned char)*p++), vtok);
-            vtok[vlen] = '\0';
-            int32_t id = find_token_id(tok, vtok);
-            if (id < 0) id = tok->unk_id;
-            if (id >= 0) {
-                if (w < BPE_WORK_MAX) work[w++] = (int32_t)id;
-                else overflowed = 1;
+            const char *end = p + 1;
+            while (*end && match_special(tok, end, &slen) < 0) end++;
+
+            while (p < end) {
+                const char *word_end = p + pretok_len(p, end, tok->pre);
+                w = 0;
+                /* Words longer than the buffer are cut: rare, and harmless. */
+                for (; p < word_end && w < BPE_WORK_MAX; p++) {
+                    char vtok[5];
+                    int  vlen = cp_to_utf8(gpt2_byte_to_cp((unsigned char)*p), vtok);
+                    vtok[vlen] = '\0';
+                    int32_t id = find_token_id(tok, vtok);
+                    if (id < 0) id = tok->unk_id;
+                    if (id >= 0) work[w++] = id;
+                }
+                w = bpe_merge(tok, work, w);
+                for (int i = 0; i < w; i++) {
+                    if (n >= out_cap) return CMOL_ERR_TRUNC;
+                    out[n++] = work[i];
+                }
             }
         }
+        return n;
     } else {
         /* ----------------------------------------------------------------
          * SentencePiece / Llama-style pre-tokenisation:
@@ -2380,27 +2622,14 @@ int cmol_tokenizer_encode(const cmol_tokenizer_t *tok,
 
         while (*p && !overflowed) {
             /* Try control-token match (greedy longest) at current position. */
-            if (tok->token_type) {
-                int32_t best_id  = -1;
-                size_t  best_len = 0;
-                int     v;
-                for (v = 0; v < tok->vocab_size; v++) {
-                    if (tok->token_type[v] != CMOL_TOKEN_CONTROL) continue;
-                    const char *ts = tok->vocab[v];
-                    size_t tl = strlen(ts);
-                    if (tl > best_len && strncmp(p, ts, tl) == 0) {
-                        best_len = tl;
-                        best_id  = v;
-                    }
-                }
-                if (best_id >= 0) {
-                    /* Control token matched — emit directly, reset ▁ state */
-                    if (w < BPE_WORK_MAX) work[w++] = best_id;
-                    else overflowed = 1;
-                    p += best_len;
-                    prefix_done = 0; /* next real text needs a fresh ▁ prefix */
-                    continue;
-                }
+            size_t  slen;
+            int32_t sid = match_special(tok, p, &slen);
+            if (sid >= 0) {
+                if (w < BPE_WORK_MAX) work[w++] = sid;
+                else overflowed = 1;
+                p += slen;
+                prefix_done = 0; /* next real text needs a fresh ▁ prefix */
+                continue;
             }
 
             /* Normal character: inject ▁ prefix on first character of segment */
@@ -2423,33 +2652,7 @@ int cmol_tokenizer_encode(const cmol_tokenizer_t *tok,
 
 #undef EMIT_CHAR
 
-    /* ----------------------------------------------------------------
-     * BPE merge loop
-     *
-     * Greedy O(w²) scan: find the adjacent pair with the lowest merge
-     * rank (highest priority), apply it, repeat until no merges remain.
-     * ---------------------------------------------------------------- */
-    if (tok->n_merges > 0 && tok->merge_result && tok->msort_idx) {
-        while (w > 1) {
-            int     best_pos  = -1;
-            int32_t best_rank = INT32_MAX;
-
-            for (int i = 0; i < w - 1; i++) {
-                int32_t rank = find_merge_rank(tok, work[i], work[i + 1]);
-                if (rank >= 0 && rank < best_rank) {
-                    best_rank = rank;
-                    best_pos  = i;
-                }
-            }
-            if (best_pos < 0) break; /* no mergeable pair remains */
-
-            /* Replace pair with the merged token, shift array left. */
-            work[best_pos] = tok->merge_result[best_rank];
-            for (int i = best_pos + 1; i < w - 1; i++)
-                work[i] = work[i + 1];
-            w--;
-        }
-    }
+    w = bpe_merge(tok, work, w);
 
     /* ----------------------------------------------------------------
      * Write merged tokens to `out`.
@@ -3484,20 +3687,17 @@ cmol_kernels_t cmol_kernels_select(void) {
  *                              blk.{i}.attn_k_norm.weight (optional, SmolLM3)
  *                              blk.{i}.ffn_gate.weight / ffn_up / ffn_down
  *
- * Scratch layout (in floats) — set up by cmol_model_forward:
- *   [0]                     x[d_model]               residual stream
- *   [d]                     xnorm[d_model]            post-RMSNorm temp
- *   [2d]                    q[d_model]                Q projection / attn-concat temp
- *   [3d]                    k_buf[kv_dim]             K projection
- *   [3d+kv]                 v_buf[kv_dim]             V projection
- *   [3d+2*kv]               scores[max_ctx]           attention score scratch
- *   [3d+2*kv+ctx]           attn_out[d_model]         attn output (reused for ffn down)
- *   [4d+2*kv+ctx]           ffn_gate[d_ffn]           gate activation
- *   [4d+2*kv+ctx+ffn]       ffn_up[d_ffn]             up   activation
- *   [4d+2*kv+ctx+2*ffn]     logits[vocab_size]        output logits
- *
- * Minimum scratch_size (bytes):
- *   (5*d_model + 2*n_kv_heads*d_head + max_ctx + 2*d_ffn + vocab_size) * sizeof(float)
+ * Scratch layout, in order (floats; size in cmol_scratch_floats):
+ *   x[d_model]              residual stream
+ *   xnorm[d_model]          post-RMSNorm temp
+ *   q[n_heads*d_head]       Q projection, then concatenated attention output
+ *   k_buf[kv_dim]           K projection   (kv_dim = n_kv_heads*d_head)
+ *   v_buf[kv_dim]           V projection
+ *   scores[max_ctx]         attention score scratch
+ *   attn_out[d_model]       attention output (reused for ffn down)
+ *   ffn_gate[d_ffn]         gate activation
+ *   ffn_up[d_ffn]           up activation
+ *   logits[vocab_size]      output logits
  */
 
 
@@ -3598,35 +3798,46 @@ void cmol_swiglu(const float *gate, const float *up, float *out, int n) {
  *
  * Note: LLaMA uses NORM style (adjacent pairs), not NEOX style (split halves).
  */
+static void rope_rotate(float *x, int n_heads, int head_dim, int pos,
+                        float freq_base, int split) {
+    int half = head_dim / 2;
+    int h, i;
+    for (i = 0; i < half; i++) {
+        float theta = (float)pos /
+                      powf(freq_base, (float)(2 * i) / (float)head_dim);
+        float cs = cosf(theta), sn = sinf(theta);
+        int   ia = split ? i        : 2 * i;
+        int   ib = split ? i + half : 2 * i + 1;
+        for (h = 0; h < n_heads; h++) {
+            float *p = x + h * head_dim;
+            float  a = p[ia], b = p[ib];
+            p[ia] = a * cs - b * sn;
+            p[ib] = a * sn + b * cs;
+        }
+    }
+}
+
 void cmol_rope_apply(float *q, float *k,
                      int pos, int n_heads, int n_kv_heads,
                      int head_dim, float freq_base) {
-    int half = head_dim / 2;
-    int h, i;
+    rope_rotate(q, n_heads,    head_dim, pos, freq_base, 0);
+    rope_rotate(k, n_kv_heads, head_dim, pos, freq_base, 0);
+}
 
-    for (h = 0; h < n_heads; h++) {
-        float *qh = q + h * head_dim;
-        for (i = 0; i < half; i++) {
-            float theta = (float)pos /
-                          powf(freq_base, (float)(2 * i) / (float)head_dim);
-            float cs = cosf(theta), sn = sinf(theta);
-            float q0 = qh[2 * i], q1 = qh[2 * i + 1];
-            qh[2 * i]     = q0 * cs - q1 * sn;
-            qh[2 * i + 1] = q0 * sn + q1 * cs;
-        }
-    }
+void cmol_rope_apply_split(float *q, float *k,
+                           int pos, int n_heads, int n_kv_heads,
+                           int head_dim, float freq_base) {
+    rope_rotate(q, n_heads,    head_dim, pos, freq_base, 1);
+    rope_rotate(k, n_kv_heads, head_dim, pos, freq_base, 1);
+}
 
-    for (h = 0; h < n_kv_heads; h++) {
-        float *kh = k + h * head_dim;
-        for (i = 0; i < half; i++) {
-            float theta = (float)pos /
-                          powf(freq_base, (float)(2 * i) / (float)head_dim);
-            float cs = cosf(theta), sn = sinf(theta);
-            float k0 = kh[2 * i], k1 = kh[2 * i + 1];
-            kh[2 * i]     = k0 * cs - k1 * sn;
-            kh[2 * i + 1] = k0 * sn + k1 * cs;
-        }
-    }
+size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx) {
+    return 3u * (size_t)hp->d_model
+         + (size_t)hp->n_heads * (size_t)hp->d_head
+         + 2u * (size_t)hp->n_kv_heads * (size_t)hp->d_head
+         + (size_t)max_ctx
+         + 2u * (size_t)hp->d_ffn
+         + (size_t)hp->vocab_size;
 }
 
 /* =========================================================================
@@ -3660,8 +3871,8 @@ static float *model_run(const cmol_model_t  *model,
     float *scratch   = session->scratch;
     float *x         = scratch;                           /* [d]       */
     float *xnorm     = x       + d;                      /* [d]       */
-    float *q_buf     = xnorm   + d;                      /* [d]       */
-    float *k_buf     = q_buf   + d;                      /* [kv]      */
+    float *q_buf     = xnorm   + d;                      /* [heads*d_head] */
+    float *k_buf     = q_buf   + hp->n_heads * hp->d_head;                    /* [kv]      */
     float *v_buf     = k_buf   + kv;                     /* [kv]      */
     float *scores    = v_buf   + kv;                     /* [ctx]     */
     float *attn_out  = scores  + ctx;                    /* [d]       */
@@ -3843,6 +4054,7 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     int d_head     = hp->d_head;
     int d_model    = hp->d_model;
     int kv_dim     = n_kv_heads * d_head;
+    int q_dim      = n_heads * d_head;   /* may differ from d_model */
 
     /* ── 1. Project Q, K, V ─────────────────────────────────────────── */
     cmol_tensor_t *wq = cmol__find_blk(tensors, n_tensors, layer, "attn_q.weight");
@@ -3854,7 +4066,7 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
         return;
     }
 
-    kn->matmul(q,     wq->data, xnorm, d_model, d_model, 1, wq->dtype);
+    kn->matmul(q,     wq->data, xnorm, q_dim,   d_model, 1, wq->dtype);
     kn->matmul(k_buf, wk->data, xnorm, kv_dim,  d_model, 1, wk->dtype);
     kn->matmul(v_buf, wv->data, xnorm, kv_dim,  d_model, 1, wv->dtype);
 
@@ -3884,9 +4096,9 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
         int nope = hp->no_rope_layer_interval > 0
                    && (layer + 1) % hp->no_rope_layer_interval == 0;
         if (!nope)
-            cmol_rope_apply(q, k_buf, pos,
-                            n_heads, n_kv_heads, d_head,
-                            hp->rope_freq_base);
+            (hp->rope_split ? cmol_rope_apply_split : cmol_rope_apply)(
+                q, k_buf, pos, n_heads, n_kv_heads, d_head,
+                hp->rope_freq_base);
     }
 
     /* ── 4. Write K, V into cache at position `pos` ──────────────────── */
@@ -3906,29 +4118,24 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     int   stride = n_kv_heads * d_head;
     int   h;
 
-    memset(out, 0, (size_t)d_model * sizeof(float));
-
+    /* Each head's query is finished with once its scores are computed, so the
+     * head's output overwrites it: q ends up as the concatenated output. */
     for (h = 0; h < n_heads; h++) {
         int    h_kv  = h * n_kv_heads / n_heads;   /* GQA head mapping */
         float *qh    = q + h * d_head;
-        float *out_h = out + h * d_head;
         size_t base  = (size_t)layer * kvcache->max_tokens * stride
                      + h_kv * d_head;
 
         cmol_attn_scores(scores, qh, kvcache->k + base, stride,
                          seqlen, d_head, scale);
         cmol_softmax(scores, seqlen);
-        cmol_attn_weighted_sum(out_h, scores, kvcache->v + base, stride,
+        memset(qh, 0, (size_t)d_head * sizeof(float));
+        cmol_attn_weighted_sum(qh, scores, kvcache->v + base, stride,
                                seqlen, d_head);
     }
 
-    /* ── 6. Output projection: wo @ out → (via q as temp) → out ──────── */
-    /*
-     * q is no longer needed (RoPE and KV write are done), so we copy
-     * the attention result there and matmul into `out`.
-     */
-    memcpy(q, out, (size_t)d_model * sizeof(float));
-    kn->matmul(out, wo->data, q, d_model, d_model, 1, wo->dtype);
+    /* ── 6. Output projection: wo @ q → out ──────────────────────────── */
+    kn->matmul(out, wo->data, q, d_model, q_dim, 1, wo->dtype);
 }
 
 /* ===== src/sampler.c ===== */
@@ -4264,20 +4471,22 @@ static size_t cmol__arena_size(const cmol_hparams_t *hp,
                                 size_t                n_tensors) {
     int ns    = cfg->max_sessions;
     int ctx   = cfg->max_ctx;
-    int d     = hp->d_model;
     int kv    = hp->n_kv_heads * hp->d_head;
-    int d_ffn = hp->d_ffn;
-    int vocab = hp->vocab_size;
     int nl    = hp->n_layers;
 
     /* Tensor descriptors */
     size_t tensor_descs = n_tensors * sizeof(cmol_tensor_t);
 
-    /* Tokenizer raw data (vocab strings, scores, token_type, merge arrays)
-     * + tokenizer_build tables (decoded_vocab, vocab_sort_idx, merge_result,
-     * msort_idx, decoded strings).
-     * Upper bound: vocab_size * 80 covers all arenas for SmolLM2/3. */
-    size_t tokenizer = (size_t)vocab * 80u;
+    /* Tokenizer, from sizes measured by cmol_gguf_peek().  Strings are stored
+     * in the file with an 8-byte length, which covers our NUL terminators:
+     *   every metadata string          <= meta_bytes
+     *   decoded_vocab strings          <= vocab_bytes
+     *   per vocab entry: 2 pointers, score, type, 2 sort indices, special id
+     *   per merge: raw pointer, left, right, result, sort index            */
+    size_t tokenizer = hp->meta_bytes + hp->vocab_bytes
+                     + (size_t)hp->n_vocab_entries * 40u
+                     + (size_t)hp->n_merge_entries * 24u
+                     + n_tensors * CMOL_MAX_TENSOR_NAME;
 
     /* Session slot structs */
     size_t session_structs = (size_t)ns * sizeof(struct cmol_session);
@@ -4286,14 +4495,7 @@ static size_t cmol__arena_size(const cmol_hparams_t *hp,
     size_t kv_per_session = 2u
         * (size_t)nl * (size_t)ctx * (size_t)kv * sizeof(float);
 
-    /* Per-session scratch:
-     *   x[d] + xnorm[d] + q[d] + k_buf[kv] + v_buf[kv] +
-     *   scores[ctx] + attn_out[d] + ffn_gate[d_ffn] + ffn_up[d_ffn] +
-     *   logits[vocab]                                                  */
-    size_t scratch_per_session = (
-        5u*(size_t)d + 2u*(size_t)kv + (size_t)ctx
-        + 2u*(size_t)d_ffn + (size_t)vocab
-    ) * sizeof(float);
+    size_t scratch_per_session = cmol_scratch_floats(hp, ctx) * sizeof(float);
 
     /* Per-session token buffer for encode during generate */
     size_t tokbuf_per_session = (size_t)ctx * sizeof(int32_t);
@@ -4424,17 +4626,13 @@ cmol_model_t *cmol_load(const char          *gguf_path,
 
     {
         const cmol_hparams_t *fhp = &m->hparams;
-        int d     = fhp->d_model;
         int kv    = fhp->n_kv_heads * fhp->d_head;
         int ctx   = c.max_ctx;
-        int d_ffn = fhp->d_ffn;
-        int vocab = fhp->vocab_size;
         int nl    = fhp->n_layers;
         int i;
 
         size_t kv_floats = (size_t)nl * (size_t)ctx * (size_t)kv;
-        size_t scratch_floats = 5u*(size_t)d + 2u*(size_t)kv
-                              + (size_t)ctx + 2u*(size_t)d_ffn + (size_t)vocab;
+        size_t scratch_floats = cmol_scratch_floats(fhp, ctx);
 
         for (i = 0; i < c.max_sessions; i++) {
             struct cmol_session *s = &m->session_slots[i];

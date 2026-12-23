@@ -32,6 +32,9 @@ cmol_err_t cmol_model_prefill(const cmol_model_t  *model,
                               int32_t              token,
                               int                  pos);
 
+/* Floats needed in session->scratch (layout: see model.c). */
+size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx);
+
 /* ---- Primitive ops exposed for unit testing --------------------------- */
 
 /* in-place RMSNorm: out[i] = x[i] / rms(x) * w[i] */
@@ -42,6 +45,11 @@ void cmol_rms_norm(const float *x, const float *w, float *out,
 void cmol_rope_apply(float *q, float *k,
                      int pos, int n_heads, int n_kv_heads,
                      int head_dim, float freq_base);
+
+/* as cmol_rope_apply, but pairs (i, i + head_dim/2) — Qwen style */
+void cmol_rope_apply_split(float *q, float *k,
+                           int pos, int n_heads, int n_kv_heads,
+                           int head_dim, float freq_base);
 
 /* SwiGLU: out[i] = silu(gate[i]) * up[i]  where silu(x) = x * sigmoid(x) */
 void cmol_swiglu(const float *gate, const float *up, float *out, int n);

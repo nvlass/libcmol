@@ -64,7 +64,7 @@ typedef struct {
     int     n_heads;               /* query heads                         */
     int     n_kv_heads;            /* key/value heads (< n_heads for GQA) */
     int     d_model;               /* embedding dimension                 */
-    int     d_head;                /* d_model / n_heads                   */
+    int     d_head;                /* attention.key_length, or d_model / n_heads */
     int     d_ffn;                 /* feed-forward inner dimension        */
     int     vocab_size;
     int     model_max_ctx;         /* max context as reported in the GGUF */
@@ -84,8 +84,16 @@ typedef struct {
      * Phase 5 will implement the actual YARN computation.               */
     int     yarn_factor_x100;      /* factor * 100, e.g. 200 for 2.0     */
 
-    /* attention.key_length if present, else 0.  Must equal d_head.      */
-    int     key_length;
+    int     rope_dim;              /* rope.dimension_count, 0 if absent.
+                                    * Must equal d_head.                  */
+    int     rope_split;            /* RoPE pairs (i, i+d_head/2) instead of
+                                    * (2i, 2i+1); implied by the arch     */
+
+    /* Metadata sizes from cmol_gguf_peek(), used to size the arena.      */
+    int     n_vocab_entries;
+    int     n_merge_entries;
+    size_t  vocab_bytes;           /* tokenizer.ggml.tokens as stored     */
+    size_t  meta_bytes;            /* whole key/value section             */
 
     /* Architecture string from general.architecture, e.g. "llama".     */
     char    arch[32];
@@ -100,12 +108,19 @@ typedef enum {
     CMOL_TOKEN_NORMAL  = 1,
     CMOL_TOKEN_UNKNOWN = 2,
     CMOL_TOKEN_CONTROL = 3,
+    CMOL_TOKEN_USER_DEFINED = 4,  /* e.g. <think>, <tool_call> in Qwen3 */
     CMOL_TOKEN_BYTE    = 6,
 } cmol_token_type_t;
 
 /* Tokenizer pre-tokenization model (from tokenizer.ggml.model) */
 #define CMOL_TOK_LLAMA  0   /* SentencePiece BPE ("llama") — default       */
 #define CMOL_TOK_GPT2   1   /* Byte-level GPT-2 BPE ("gpt2", "qwen2", …)  */
+
+/* Word-splitting rule applied before byte-level BPE (tokenizer.ggml.pre) */
+#define CMOL_PRE_LLAMA3 0   /* llama-bpe, falcon3, smaug-bpe — default     */
+#define CMOL_PRE_QWEN2  1   /* as LLAMA3, but digits are split singly      */
+#define CMOL_PRE_GPT2   2
+#define CMOL_PRE_SMOLLM 3   /* as GPT2, but digits are split singly        */
 
 typedef struct {
     /* ── raw data from GGUF parse (set by gguf.c) ──────────────────── */
@@ -114,6 +129,7 @@ typedef struct {
     uint8_t           *token_type;   /* [vocab_size] cmol_token_type_t     */
     int                vocab_size;
     int                tok_model;    /* CMOL_TOK_LLAMA or CMOL_TOK_GPT2   */
+    int                pre;          /* CMOL_PRE_*, for CMOL_TOK_GPT2     */
 
     /* BPE merge rules (index = priority; 0 = highest).
      * merge_left[i] + merge_right[i] → some result token.
@@ -130,6 +146,8 @@ typedef struct {
     /* ── built by cmol_tokenizer_build() (set by tokenizer.c) ──────── */
     const char       **decoded_vocab;   /* [vocab_size] ▁→space, <0xNN>→byte */
     int32_t           *vocab_sort_idx;  /* [vocab_size] sorted for str→ID lookup */
+    int32_t           *special_ids;     /* [n_special] tokens matched verbatim  */
+    int                n_special;
     int32_t           *merge_result;    /* [n_merges]   result token for merge i */
     int32_t           *msort_idx;       /* [n_merges]   sorted for pair→rank lookup */
 } cmol_tokenizer_t;
