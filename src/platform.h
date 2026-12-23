@@ -44,7 +44,8 @@ void cmol_mmap_close(cmol_mmap_t *m);
  *
  * Targets:
  *   x86-64   — CPUID leaf 7 subleaf 0 (AVX2 / AVX-512F)
- *   AArch64  — ASIMD is mandatory; neon is always 1
+ *   AArch64  — ASIMD is mandatory; neon is always 1.  dotprod (SDOT) is
+ *              optional: sysctl on Apple, AT_HWCAP on Linux
  *   ARMv7    — Linux AT_HWCAP / HWCAP_NEON
  *   ARMv6    — no NEON (Raspberry Pi Zero W); all fields 0
  *   Other    — all fields 0; scalar fallback used
@@ -54,6 +55,7 @@ typedef struct {
     int avx512f; /* x86: AVX-512 Foundation                */
     int avx2;    /* x86: Advanced Vector Extensions 2      */
     int neon;    /* ARM: NEON (ARMv7) / ASIMD (AArch64)    */
+    int dotprod; /* AArch64: SDOT (ARMv8.2+, optional)     */
 } cmol_cpu_t;
 
 /*
