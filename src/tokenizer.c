@@ -193,6 +193,34 @@ static int is_special(const cmol_tokenizer_t *tok, int id) {
            tok->vocab[id][0] != '\0';
 }
 
+int cmol_tokenizer_is_stop(const cmol_tokenizer_t *tok, int32_t id) {
+    for (int i = 0; i < tok->n_stop; i++)
+        if (tok->stop_ids[i] == id) return 1;
+    return 0;
+}
+
+static void add_stop(cmol_tokenizer_t *tok, int32_t id) {
+    if (id >= 0 && tok->n_stop < CMOL_MAX_STOP && !cmol_tokenizer_is_stop(tok, id))
+        tok->stop_ids[tok->n_stop++] = id;
+}
+
+/* GGUF names one EOS, but chat models may also end with another token
+ * (Llama 3.2: <|eot_id|>, <|eom_id|>, <|end_of_text|>).  Like llama.cpp, find
+ * them by text; unlike it, only among special tokens, so that an ordinary
+ * "</s>" in generated HTML doesn't end the reply. */
+static void find_stop_tokens(cmol_tokenizer_t *tok) {
+    static const char *const names[] = {
+        "<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|eom_id|>",
+        "<|end_of_text|>", "<|end|>", "<end_of_turn>", "<eos>", "</s>",
+    };
+    add_stop(tok, tok->eos_id);
+    if (!tok->token_type) return;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        int32_t id = find_token_id(tok, names[i]);
+        if (id >= 0 && is_special(tok, id)) add_stop(tok, id);
+    }
+}
+
 cmol_err_t cmol_tokenizer_build(cmol_tokenizer_t *tok, cmol_arena_t *arena) {
     if (!tok || !arena)           return CMOL_ERR_ARGS;
     if (tok->vocab_size == 0)     return CMOL_ERR_INVALID;
@@ -266,6 +294,7 @@ cmol_err_t cmol_tokenizer_build(cmol_tokenizer_t *tok, cmol_arena_t *arena) {
         for (int i = 0; i < V; i++)
             if (is_special(tok, i)) tok->special_ids[tok->n_special++] = i;
     }
+    find_stop_tokens(tok);
 
     /* ------------------------------------------------------------------
      * 4. decoded_vocab[V] — output form of each token:

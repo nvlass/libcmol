@@ -508,7 +508,7 @@ int cmol_step(cmol_session_t *s, int32_t *token) {
     next = cmol_sample(logits, m->hparams.vocab_size, &g->params, g->rng);
     if (token) *token = next;
 
-    if (m->tokenizer.eos_id >= 0 && next == m->tokenizer.eos_id) {
+    if (cmol_tokenizer_is_stop(&m->tokenizer, next)) {
         g->active = 0;
         return CMOL_STEP_DONE;
     }

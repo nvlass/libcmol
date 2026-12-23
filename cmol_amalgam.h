@@ -153,7 +153,8 @@ typedef struct cmol_session cmol_session_t;
  *
  *   piece    — NOT null-terminated; valid for exactly `len` bytes.
  *   len      — byte length of this piece (may be 0 for control tokens).
- *   is_eos   — non-zero when this is the end-of-sequence token.
+ *   is_eos   — non-zero when this token ends the reply: the model's EOS or
+ *              another end-of-turn token, such as Llama 3's <|eom_id|>.
  *
  * Return 0 to continue generation.
  * Return non-zero to abort early (cmol_generate still returns CMOL_OK).
@@ -270,7 +271,7 @@ cmol_err_t cmol_generate(cmol_session_t          *s,
  *
  *   CMOL_STEP_PROMPT — read one prompt token; nothing generated yet
  *   CMOL_STEP_TOKEN  — *token is the next token of the reply
- *   CMOL_STEP_DONE   — finished.  *token is the end-of-sequence token, or -1
+ *   CMOL_STEP_DONE   — finished.  *token is the token that ended the reply, or -1
  *                      if max_new_tokens or the context limit was reached
  *   negative         — a cmol_err_t
  *
@@ -574,6 +575,8 @@ typedef enum {
 #define CMOL_TOK_LLAMA  0   /* SentencePiece BPE ("llama") — default       */
 #define CMOL_TOK_GPT2   1   /* Byte-level GPT-2 BPE ("gpt2", "qwen2", …)  */
 
+#define CMOL_MAX_STOP 8
+
 /* Word-splitting rule applied before byte-level BPE (tokenizer.ggml.pre) */
 #define CMOL_PRE_LLAMA3 0   /* llama-bpe, falcon3, smaug-bpe — default     */
 #define CMOL_PRE_QWEN2  1   /* as LLAMA3, but digits are split singly      */
@@ -599,6 +602,8 @@ typedef struct {
     int32_t bos_id;
     int32_t eos_id;
     int32_t unk_id;
+    int32_t stop_ids[CMOL_MAX_STOP]; /* tokens that end a reply, incl. eos_id */
+    int     n_stop;
     int     add_bos;   /* 1 = prepend BOS on encode (default), 0 = don't */
 
     /* ── built by cmol_tokenizer_build() (set by tokenizer.c) ──────── */
@@ -854,6 +859,9 @@ cmol_err_t cmol_gguf_check_supported(const cmol_hparams_t *hp,
  * Returns CMOL_OK on success, CMOL_ERR_OOM / CMOL_ERR_INVALID on failure.
  * ====================================================================== */
 cmol_err_t cmol_tokenizer_build(cmol_tokenizer_t *tok, cmol_arena_t *arena);
+
+/* 1 if `id` ends a reply: EOS, or another end-of-turn / end-of-text token. */
+int cmol_tokenizer_is_stop(const cmol_tokenizer_t *tok, int32_t id);
 
 /* =========================================================================
  * cmol_tokenizer_encode
@@ -1399,6 +1407,8 @@ static const uint8_t GV_WIDTH[] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
 #define K_TOK_PRE     "tokenizer.ggml.pre"
 #define K_TOK_BOS     "tokenizer.ggml.bos_token_id"
 #define K_TOK_EOS     "tokenizer.ggml.eos_token_id"
+#define K_TOK_EOT     "tokenizer.ggml.eot_token_id"
+#define K_TOK_EOM     "tokenizer.ggml.eom_token_id"
 #define K_TOK_UNK     "tokenizer.ggml.unknown_token_id"
 #define K_TOK_ADD_BOS "tokenizer.ggml.add_bos_token"
 
@@ -1657,6 +1667,9 @@ static cmol_err_t read_kv(gcur_t *c, cmol_arena_t *a, char *arch,
         else if (kmatch(key, arch, SUFFIX_ROPE_DIM))  hp->rope_dim              = (int)v;
         else if (!strcmp(key, K_TOK_BOS))             tok->bos_id               = (int32_t)v;
         else if (!strcmp(key, K_TOK_EOS))             tok->eos_id               = (int32_t)v;
+        else if (!strcmp(key, K_TOK_EOT) || !strcmp(key, K_TOK_EOM)) {
+            if (tok->n_stop < CMOL_MAX_STOP) tok->stop_ids[tok->n_stop++] = (int32_t)v;
+        }
         else if (!strcmp(key, K_TOK_UNK))             tok->unk_id               = (int32_t)v;
         return CMOL_OK;
     }
@@ -2232,6 +2245,34 @@ static int is_special(const cmol_tokenizer_t *tok, int id) {
            tok->vocab[id][0] != '\0';
 }
 
+int cmol_tokenizer_is_stop(const cmol_tokenizer_t *tok, int32_t id) {
+    for (int i = 0; i < tok->n_stop; i++)
+        if (tok->stop_ids[i] == id) return 1;
+    return 0;
+}
+
+static void add_stop(cmol_tokenizer_t *tok, int32_t id) {
+    if (id >= 0 && tok->n_stop < CMOL_MAX_STOP && !cmol_tokenizer_is_stop(tok, id))
+        tok->stop_ids[tok->n_stop++] = id;
+}
+
+/* GGUF names one EOS, but chat models may also end with another token
+ * (Llama 3.2: <|eot_id|>, <|eom_id|>, <|end_of_text|>).  Like llama.cpp, find
+ * them by text; unlike it, only among special tokens, so that an ordinary
+ * "</s>" in generated HTML doesn't end the reply. */
+static void find_stop_tokens(cmol_tokenizer_t *tok) {
+    static const char *const names[] = {
+        "<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|eom_id|>",
+        "<|end_of_text|>", "<|end|>", "<end_of_turn>", "<eos>", "</s>",
+    };
+    add_stop(tok, tok->eos_id);
+    if (!tok->token_type) return;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        int32_t id = find_token_id(tok, names[i]);
+        if (id >= 0 && is_special(tok, id)) add_stop(tok, id);
+    }
+}
+
 cmol_err_t cmol_tokenizer_build(cmol_tokenizer_t *tok, cmol_arena_t *arena) {
     if (!tok || !arena)           return CMOL_ERR_ARGS;
     if (tok->vocab_size == 0)     return CMOL_ERR_INVALID;
@@ -2305,6 +2346,7 @@ cmol_err_t cmol_tokenizer_build(cmol_tokenizer_t *tok, cmol_arena_t *arena) {
         for (int i = 0; i < V; i++)
             if (is_special(tok, i)) tok->special_ids[tok->n_special++] = i;
     }
+    find_stop_tokens(tok);
 
     /* ------------------------------------------------------------------
      * 4. decoded_vocab[V] — output form of each token:
@@ -5220,7 +5262,7 @@ int cmol_step(cmol_session_t *s, int32_t *token) {
     next = cmol_sample(logits, m->hparams.vocab_size, &g->params, g->rng);
     if (token) *token = next;
 
-    if (m->tokenizer.eos_id >= 0 && next == m->tokenizer.eos_id) {
+    if (cmol_tokenizer_is_stop(&m->tokenizer, next)) {
         g->active = 0;
         return CMOL_STEP_DONE;
     }

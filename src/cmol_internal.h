@@ -116,6 +116,8 @@ typedef enum {
 #define CMOL_TOK_LLAMA  0   /* SentencePiece BPE ("llama") — default       */
 #define CMOL_TOK_GPT2   1   /* Byte-level GPT-2 BPE ("gpt2", "qwen2", …)  */
 
+#define CMOL_MAX_STOP 8
+
 /* Word-splitting rule applied before byte-level BPE (tokenizer.ggml.pre) */
 #define CMOL_PRE_LLAMA3 0   /* llama-bpe, falcon3, smaug-bpe — default     */
 #define CMOL_PRE_QWEN2  1   /* as LLAMA3, but digits are split singly      */
@@ -141,6 +143,8 @@ typedef struct {
     int32_t bos_id;
     int32_t eos_id;
     int32_t unk_id;
+    int32_t stop_ids[CMOL_MAX_STOP]; /* tokens that end a reply, incl. eos_id */
+    int     n_stop;
     int     add_bos;   /* 1 = prepend BOS on encode (default), 0 = don't */
 
     /* ── built by cmol_tokenizer_build() (set by tokenizer.c) ──────── */

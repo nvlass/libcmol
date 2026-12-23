@@ -359,6 +359,31 @@ static int encodes_to(int pre, const char *text, const int32_t *want, int n) {
         && memcmp(out, want, (size_t)n * sizeof *want) == 0;
 }
 
+static void test_stop_tokens(void) {
+    SECTION("Stop tokens");
+    static const char *vocab[] = { "a", "<|eot_id|>", "<|eom_id|>", "</s>",
+                                   "<|end_of_text|>", "<x>" };
+    static uint8_t     types[] = { 1, 3, 3, 1, 3, 3 };
+    static uint8_t     abuf[4096];
+    cmol_arena_t       arena;
+    cmol_tokenizer_t   tok;
+
+    memset(&tok, 0, sizeof tok);
+    tok.vocab = vocab;  tok.vocab_size = 6;  tok.token_type = types;
+    tok.bos_id = tok.unk_id = -1;
+    tok.eos_id = 1;
+    tok.stop_ids[tok.n_stop++] = 5; /* as set by gguf.c from eot_token_id */
+    cmol_arena_init(&arena, abuf, sizeof abuf);
+    CHECK(cmol_tokenizer_build(&tok, &arena) == CMOL_OK, "build succeeds");
+    CHECK(cmol_tokenizer_is_stop(&tok, 1),  "EOS");
+    CHECK(cmol_tokenizer_is_stop(&tok, 2) && cmol_tokenizer_is_stop(&tok, 4),
+          "other end tokens found by name");
+    CHECK(cmol_tokenizer_is_stop(&tok, 5),  "token named in the metadata");
+    CHECK(!cmol_tokenizer_is_stop(&tok, 3), "ordinary </s> text is not a stop token");
+    CHECK(!cmol_tokenizer_is_stop(&tok, 0) && !cmol_tokenizer_is_stop(&tok, -1), "nothing else");
+    CHECK(tok.n_stop == 4,                  "no duplicates");
+}
+
 static void test_word_splitting(void) {
     SECTION("Byte-level BPE word splitting");
     static const int32_t one_by_one[] = { 1, 1, 1, 1 };
@@ -395,6 +420,7 @@ int main(void) {
     test_byte_token_decode();
 
     test_word_splitting();
+    test_stop_tokens();
 
     printf("\n=== %d/%d passed", g_pass, g_tests);
     if (g_fail) printf(", %d FAILED", g_fail);

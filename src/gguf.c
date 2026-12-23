@@ -78,6 +78,8 @@ static const uint8_t GV_WIDTH[] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
 #define K_TOK_PRE     "tokenizer.ggml.pre"
 #define K_TOK_BOS     "tokenizer.ggml.bos_token_id"
 #define K_TOK_EOS     "tokenizer.ggml.eos_token_id"
+#define K_TOK_EOT     "tokenizer.ggml.eot_token_id"
+#define K_TOK_EOM     "tokenizer.ggml.eom_token_id"
 #define K_TOK_UNK     "tokenizer.ggml.unknown_token_id"
 #define K_TOK_ADD_BOS "tokenizer.ggml.add_bos_token"
 
@@ -336,6 +338,9 @@ static cmol_err_t read_kv(gcur_t *c, cmol_arena_t *a, char *arch,
         else if (kmatch(key, arch, SUFFIX_ROPE_DIM))  hp->rope_dim              = (int)v;
         else if (!strcmp(key, K_TOK_BOS))             tok->bos_id               = (int32_t)v;
         else if (!strcmp(key, K_TOK_EOS))             tok->eos_id               = (int32_t)v;
+        else if (!strcmp(key, K_TOK_EOT) || !strcmp(key, K_TOK_EOM)) {
+            if (tok->n_stop < CMOL_MAX_STOP) tok->stop_ids[tok->n_stop++] = (int32_t)v;
+        }
         else if (!strcmp(key, K_TOK_UNK))             tok->unk_id               = (int32_t)v;
         return CMOL_OK;
     }
