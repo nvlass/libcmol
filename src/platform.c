@@ -166,7 +166,7 @@ cmol_cpu_t cmol_detect_cpu(void) {
     cpu.neon = (hwcap & HWCAP_NEON) != 0;
 #endif
     /* ARMv6 (RPi Zero W): __ARM_NEON not defined, getauxval returns 0
-     * for HWCAP_NEON → cpu.neon stays 0 → scalar fallback selected. */
+     * for HWCAP_NEON → cpu.neon stays 0 → integer fallback selected. */
     return cpu;
 }
 

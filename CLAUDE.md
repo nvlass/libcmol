@@ -90,9 +90,13 @@ index = ((layer * max_tokens + pos) * n_kv_heads + h_kv) * d_head
 ### SIMD Dispatch
 
 `cmol_kernels_select()` called once in `cmol_load()`; sets `kn->matmul` function pointer.
-Priority: `avx512f` > `avx2` > `neon-dotprod` > `neon` > `scalar`.
+Priority: `avx512f` > `avx2` > `neon-dotprod` > `neon` > `int`.
+`int` is portable C integer code (ARMv6, RISC-V, WASM, old x86); on ARMv6 it uses SMLAD and is
+named `int-smlad`. `cmol_matmul_scalar` is the float reference for tests and is never selected
+(`int` calls it for F32/F16 and n > 1).
 NEON quantised matmul (n=1) quantises the activation to int8 and uses integer dot products
-like llama.cpp, so its output differs slightly from the float scalar/AVX kernels.
+like llama.cpp, as does `int`, so their output differs slightly from the float
+scalar/AVX kernels.
 `neon-dotprod` (SDOT: Apple Silicon, RPi 5) and `neon` (RPi 3/4) agree up to float rounding.
 Each kernel uses `__attribute__((target(...)))` — no global `-march` required at compile time.
 
