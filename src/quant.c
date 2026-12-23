@@ -405,6 +405,9 @@ static inline uint32_t int_load32(const void *p) {
 #if defined(__ARM_FEATURE_SIMD32) && defined(__GNUC__)
 
 #define INT_KERNEL_NAME "int-smlad"
+/* ARM11 has no hardware prefetcher: ~25% less time on a Pi Zero, flat from 96
+ * to 256 bytes ahead.  Gains nothing, or slows things down, on an Apple M1. */
+#define INT_PREFETCH(p) __builtin_prefetch((const char *)(p) + 128)
 /* Stored as 0,2,1,3 so each word pairs up with alternate bytes of v. */
 #define INT_SLOT(j) (((j) & ~3) | (((j) & 1) << 1) | (((j) >> 1) & 1))
 
@@ -423,6 +426,7 @@ static inline int32_t int_dot4(int32_t acc, uint32_t v, const int16_t *x) {
 #else
 
 #define INT_KERNEL_NAME "int"
+#define INT_PREFETCH(p) ((void)0)
 #define INT_SLOT(j) (j)
 
 static inline int32_t int_dot4(int32_t acc, uint32_t v, const int16_t *x) {
@@ -462,6 +466,7 @@ static float int_row_q8_0(const q8_0_block_t *w, const int_act_t *act, int nb) {
     int   i, j;
     for (i = 0; i < nb; i++, x += 32, sums += 2) {
         int32_t s = 0;
+        INT_PREFETCH(w + i);
         for (j = 0; j < 32; j += 4)
             s = int_dot4(s, int_load32(w[i].qs + j) ^ 0x80808080u, x + j);
         s   -= 128 * (sums[0] + sums[1]);
@@ -484,6 +489,7 @@ static float int_row_q5_0(const q5_0_block_t *w, const int_act_t *act, int nb) {
     for (i = 0; i < nb; i++, x += 32, sums += 2) {
         uint32_t qh = int_load32(w[i].qh);
         int32_t  lo = 0, hi = 0;
+        INT_PREFETCH(w + i);
         for (j = 0; j < 16; j += 4, qh >>= 4) {
             uint32_t q = int_load32(w[i].qs + j);
             lo = int_dot4(lo, ( q       & 0x0F0F0F0Fu) | bit4[ qh        & 15u], x + j);
@@ -505,6 +511,7 @@ static float int_row_q4_k(const q4_k_block_t *w, const int_act_t *act, int nb) {
             const uint8_t *qs = w[i].qs + p * 32;
             int32_t lo = 0, hi = 0;
             uint8_t sc0, mn0, sc1, mn1;
+            INT_PREFETCH(qs);
             q4k_get_scale_min(2 * p,     w[i].scales, &sc0, &mn0);
             q4k_get_scale_min(2 * p + 1, w[i].scales, &sc1, &mn1);
             for (j = 0; j < 32; j += 4) {
@@ -537,6 +544,9 @@ static float int_row_q6_k(const q6_k_block_t *w, const int_act_t *act, int nb) {
             const int16_t *sm = sums + s0;
             const int8_t  *sc = w[i].scales + s0;
             int32_t        a = 0, b = 0, c = 0, d = 0;
+            INT_PREFETCH(ql);
+            INT_PREFETCH(ql + 32);
+            INT_PREFETCH(qh);
             for (j = 0; j < 16; j += 4) {
                 uint32_t l0 = int_load32(ql + j), l1 = int_load32(ql + j + 32);
                 uint32_t h  = int_load32(qh + j);
