@@ -182,8 +182,6 @@ static void test_chatml_format(void) {
  * Section 2: live tests — require CMOL_TEST_GGUF
  * ====================================================================== */
 
-#ifdef CMOL_TEST_GGUF
-
 /* ── Callback helpers (live tests only) ──────────────────────────────────── */
 
 typedef struct {
@@ -406,6 +404,31 @@ static void live_test_session_reset(cmol_model_t *m) {
     cmol_session_release(s);
 }
 
+static void live_test_repeat_window(cmol_model_t *m) {
+    printf("\n[Live: repeat_last_n bounds the penalty window]\n");
+    if (!m) { printf("  SKIP  (no model)\n"); return; }
+
+    static const int windows[2] = { 1, 128 };
+    collect_ctx_t ctx[2];
+    int i;
+
+    memset(ctx, 0, sizeof ctx);
+    for (i = 0; i < 2; i++) {
+        cmol_gen_params_t p = CMOL_DEFAULT_PARAMS;
+        p.temperature    = 0.0f;
+        p.max_new_tokens = 40;
+        p.repeat_penalty = 1.5f;
+        p.repeat_last_n  = windows[i];
+
+        cmol_session_t *s = cmol_session_acquire(m);
+        if (!s) { FAIL("acquire session"); return; }
+        cmol_generate(s, "Hello", &p, collect_cb, &ctx[i]);
+        cmol_session_release(s);
+    }
+    CHECK(strcmp(ctx[0].buf, ctx[1].buf) != 0,
+          "windows of 1 and 128 give different output");
+}
+
 static void live_test_multi_turn(cmol_model_t *m) {
     printf("\n[Live: multi-turn (KV cache accumulation)]\n");
     if (!m) { printf("  SKIP  (no model)\n"); return; }
@@ -431,8 +454,6 @@ static void live_test_multi_turn(cmol_model_t *m) {
     cmol_session_release(s);
 }
 
-#endif /* CMOL_TEST_GGUF */
-
 /* =========================================================================
  * main
  * ====================================================================== */
@@ -451,9 +472,12 @@ int main(void) {
     test_encode_null_guards();
     test_chatml_format();
 
-#ifdef CMOL_TEST_GGUF
     /* ── Live tests ─────────────────────────────────────────────────────── */
-    const char *gguf_path = CMOL_TEST_GGUF;
+    const char *gguf_path = getenv("CMOL_TEST_GGUF");
+    if (!gguf_path || !gguf_path[0]) {
+        printf("\n[Live tests skipped — set CMOL_TEST_GGUF=/path/to/model.gguf]\n");
+        goto done;
+    }
     printf("\n[Live tests — model: %s]\n", gguf_path);
 
     cmol_model_t *m = NULL;
@@ -466,13 +490,12 @@ int main(void) {
     live_test_callback_abort(m);
     live_test_session_reset(m);
     live_test_multi_turn(m);
+    live_test_repeat_window(m);
 
     cmol_free(m);
     PASS("cmol_free succeeds");
-#else
-    printf("\n[Live tests skipped — set CMOL_TEST_GGUF=/path/to/model.gguf]\n");
-#endif
 
+done:
     printf("\n=== %d/%d passed ===\n", g_pass, g_pass + g_fail);
     return g_fail ? 1 : 0;
 }

@@ -123,8 +123,6 @@ static void test_pool_bitmask(void) {
  * Live tests — require CMOL_TEST_GGUF
  * ====================================================================== */
 
-#ifdef CMOL_TEST_GGUF
-
 #define LIVE_SESSIONS  4
 #define LIVE_ROUNDS    8
 #define LIVE_MAX_TOKS  16
@@ -206,11 +204,10 @@ static void live_test_concurrent_generate(cmol_model_t *m) {
             if (strcmp(args[0].output, args[i].output) != 0) all_same = 0;
 
         if (!all_same) {
-            printf("       round %d outputs differ (expected with GQA/KV sharing):\n", r);
+            FAIL("greedy outputs identical across threads");
+            printf("       round %d outputs differ:\n", r);
             for (i = 0; i < LIVE_SESSIONS; i++)
                 printf("         [%d] \"%s\"\n", i, args[i].output);
-            /* Not necessarily a bug if sessions share KV cache regions,
-             * but generation should still succeed without crashes. */
         }
     }
 
@@ -267,7 +264,7 @@ static void live_test_session_independence(cmol_model_t *m) {
     p.max_new_tokens = 8;
 
     /* Run both sequentially but on separate sessions */
-    char out1[256] = {0}, out2[256] = {0};
+    char out1[512] = {0}, out2[512] = {0};
 
     /* s1: generates from fresh state */
     thread_arg_t a1; a1.model = m; a1.n_tokens = 0;
@@ -289,8 +286,6 @@ static void live_test_session_independence(cmol_model_t *m) {
     cmol_session_release(s2);
 }
 
-#endif /* CMOL_TEST_GGUF */
-
 /* =========================================================================
  * main
  * ====================================================================== */
@@ -301,15 +296,19 @@ int main(void) {
     test_mutex_stress();
     test_pool_bitmask();
 
-#ifdef CMOL_TEST_GGUF
-    printf("\n[Live: loading model: %s]\n", CMOL_TEST_GGUF);
+    const char *gguf_path = getenv("CMOL_TEST_GGUF");
+    if (!gguf_path || !gguf_path[0]) {
+        printf("\n[Live tests skipped — set CMOL_TEST_GGUF=/path/to/model.gguf]\n");
+        goto done;
+    }
+    printf("\n[Live: loading model: %s]\n", gguf_path);
 
     cmol_config_t cfg = CMOL_DEFAULT_CONFIG;
     cfg.max_sessions  = LIVE_SESSIONS;
     cfg.max_ctx       = 256;   /* small context keeps tests fast */
 
     cmol_err_t    err;
-    cmol_model_t *m = cmol_load(CMOL_TEST_GGUF, &cfg, &err);
+    cmol_model_t *m = cmol_load(gguf_path, &cfg, &err);
 
     if (!m) {
         fprintf(stderr, "  FAIL  cmol_load: %s\n", cmol_strerror(err));
@@ -322,10 +321,8 @@ int main(void) {
         cmol_free(m);
         PASS("cmol_free succeeded");
     }
-#else
-    printf("\n[Live tests skipped — set CMOL_TEST_GGUF=/path/to/model.gguf]\n");
-#endif
 
+done:
     printf("\n=== %d/%d passed ===\n", g_pass, g_pass + g_fail);
     return g_fail ? 1 : 0;
 }

@@ -8,7 +8,7 @@ Zero allocations after `cmol_load()`. Single-header release via `make amalgamate
 ```sh
 make debug           # ASAN+UBSAN debug object → build/cmol_d.o
 make release         # Optimised static library → build/libcmol.a
-make test            # Run all tests (links each test against cmol_d.o)
+make test            # Run all tests (links each test against cmol_t.o: -O2 + ASAN/UBSAN)
 make compdb          # Regenerate compile_commands.json for clangd
 make amalgamate      # Generate cmol_amalgam.h single-header
 

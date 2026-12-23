@@ -60,9 +60,11 @@ void cmol_rng_seed(uint64_t state[4], unsigned int seed) {
     uint64_t x;
     if (seed == 0) {
         /* Non-deterministic: XOR time, a counter, and the state pointer. */
-        static uint64_t g_counter = 0;
+        /* 32-bit so the atomic stays lock-free on ARMv6 (no libatomic). */
+        static uint32_t g_counter = 0;
+        uint32_t count = __atomic_add_fetch(&g_counter, 1u, __ATOMIC_RELAXED);
         x  = (uint64_t)time(NULL);
-        x ^= ++g_counter * 6364136223846793005ULL;
+        x ^= count * 6364136223846793005ULL;
         x ^= (uint64_t)(uintptr_t)state;
         if (!x) x = 0xDEADBEEFCAFEBABEULL;
     } else {

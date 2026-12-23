@@ -316,7 +316,10 @@ cmol_session_t *cmol_session_acquire(cmol_model_t *m) {
     int slot = __builtin_ctz(m->pool_free);
     m->pool_free &= ~(1u << slot);
     pthread_mutex_unlock(&m->pool_lock);
-    return &m->session_slots[slot];
+
+    cmol_session_t *s = &m->session_slots[slot];
+    cmol_session_reset(s); /* slot may hold a previous owner's conversation */
+    return s;
 }
 
 void cmol_session_release(cmol_session_t *s) {
@@ -465,13 +468,13 @@ cmol_err_t cmol_generate(cmol_session_t          *s,
     int32_t repeat_buf[CMOL_REPEAT_BUF];
     int     repeat_head = 0;   /* next write position (wraps)  */
     int     repeat_fill = 0;   /* entries currently valid       */
+    int     last_n      = params->repeat_last_n;
+    if (last_n <= 0 || last_n > CMOL_REPEAT_BUF) last_n = CMOL_REPEAT_BUF;
     {
-        int last_n = params->repeat_last_n;
-        if (last_n <= 0 || last_n > CMOL_REPEAT_BUF) last_n = CMOL_REPEAT_BUF;
         int seed_n = n_prompt < last_n ? n_prompt : last_n;
         for (i = 0; i < seed_n; i++)
             repeat_buf[i] = s->token_buf[n_prompt - seed_n + i];
-        repeat_head = seed_n % CMOL_REPEAT_BUF;
+        repeat_head = seed_n % last_n;
         repeat_fill = seed_n;
     }
 
@@ -503,8 +506,8 @@ cmol_err_t cmol_generate(cmol_session_t          *s,
 
         /* ── Push generated token into repeat window ──────────────────── */
         repeat_buf[repeat_head] = next_tok;
-        repeat_head = (repeat_head + 1) % CMOL_REPEAT_BUF;
-        if (repeat_fill < CMOL_REPEAT_BUF) repeat_fill++;
+        repeat_head = (repeat_head + 1) % last_n;
+        if (repeat_fill < last_n) repeat_fill++;
 
         n_generated++;
         if (max_new > 0 && n_generated >= max_new) break;
