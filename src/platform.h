@@ -12,7 +12,28 @@
 #define CMOL_PLATFORM_H
 
 #include <stddef.h>
+#ifndef CMOL_NO_THREADS
+#  include <pthread.h>
+#endif
 #include "../include/cmol.h"
+
+/* =========================================================================
+ * Mutex  (does nothing with CMOL_NO_THREADS)
+ * ====================================================================== */
+
+#ifndef CMOL_NO_THREADS
+typedef pthread_mutex_t cmol_mutex_t;
+static inline int  cmol_mutex_init(cmol_mutex_t *l)    { return pthread_mutex_init(l, NULL); }
+static inline void cmol_mutex_destroy(cmol_mutex_t *l) { pthread_mutex_destroy(l); }
+static inline void cmol_mutex_lock(cmol_mutex_t *l)    { pthread_mutex_lock(l); }
+static inline void cmol_mutex_unlock(cmol_mutex_t *l)  { pthread_mutex_unlock(l); }
+#else
+typedef char cmol_mutex_t;
+static inline int  cmol_mutex_init(cmol_mutex_t *l)    { *l = 0; return 0; }
+static inline void cmol_mutex_destroy(cmol_mutex_t *l) { (void)l; }
+static inline void cmol_mutex_lock(cmol_mutex_t *l)    { (void)l; }
+static inline void cmol_mutex_unlock(cmol_mutex_t *l)  { (void)l; }
+#endif
 
 /* =========================================================================
  * Memory-mapped file

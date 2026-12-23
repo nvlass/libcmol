@@ -10,6 +10,7 @@ make debug           # ASAN+UBSAN debug object → build/cmol_d.o
 make release         # Optimised static library → build/libcmol.a
 make test            # Run all tests (links each test against cmol_t.o: -O2 + ASAN/UBSAN)
 make compdb          # Regenerate compile_commands.json for clangd
+make shared          # build/libcmol.dylib or .so
 make amalgamate      # Generate cmol_amalgam.h single-header
 
 # Fetch model files (requires curl, wget, or pip install huggingface_hub)
@@ -145,17 +146,17 @@ Q6\_K value reconstruction: `lo | (hi << 4) - 32`, range `[-32, 31]`.
 
 ## Phases 7–10 — Completed
 
-`cmol_load()` layout:
-1. `cmol_gguf_peek()` → hparams + n_tensors count
-2. Clamp/resolve config (max_ctx, max_sessions, prefill_chunk)
-3. Compute `total_buf = sizeof(cmol_model_t) aligned-16 + arena_need`
-4. Single `malloc(total_buf)` → model struct at `buf[0]` → `cmol_arena_init()` at `buf + model_hdr`
-5. `cmol_mmap_open()` the GGUF
-6. `cmol_gguf_parse()` → tensors + tokenizer raw data → arena
-7. `cmol_tokenizer_build()` → runtime lookup tables → arena
-8. `cmol_kernels_select()` → `model->kernels`
-9. Allocate per-session: `session_slots[]`, `kvcache.k/v`, `scratch`, `token_buf` all from arena
-10. `pool_free` bitmask, `pthread_mutex_init()`
+Loading (`api.c`): `cmol_load()` (mmap) and `cmol_load_buffer()` (caller's memory) both go through `load()`:
+1. `plan_load()`: `cmol_gguf_peek()` + config defaults → size of the one work block
+2. Work block: `malloc`, or the caller's (`arena_buf == NULL`). Model struct first, arena after it
+3. `init_model()`: parse → check supported → tokenizer tables → sessions → kernels → mutex
+
+### Embedding switches
+
+`cmol.mk` is the single source of build flags (our Makefile includes it). `CMOL_NO_FILES`,
+`CMOL_NO_THREADS`, `CMOL_NO_CLOCK` remove mmap, pthread and `time()`. Keep OS calls inside
+`platform.*` or behind one of these, and check with `make -C examples/baremetal run`
+(RISC-V, no OS; needs riscv64-elf-gcc, picolibc, QEMU).
 
 Generation: `cmol_generate()` is a loop over `cmol_begin()` + `cmol_step()`; state is in `session->gen`.
 1. `cmol_begin()`: encode the prompt → `session->token_buf`, copy params, seed RNG and repeat window. No inference. Prompt too long → `CMOL_ERR_CTX_FULL`

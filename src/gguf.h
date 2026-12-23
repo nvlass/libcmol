@@ -34,14 +34,14 @@ cmol_tensor_t *cmol_gguf_find_tensor(cmol_tensor_t *tensors, int n,
 
 /*
  * cmol_gguf_peek — read only the GGUF header and architecture metadata
- * from `path`, without a full parse or mmap.
+ * of an open file, without a full parse.
  *
  * Used by cmol_arena_estimate() to compute memory requirements before
  * committing to a full load.  Returns CMOL_OK on success.
  */
-cmol_err_t cmol_gguf_peek(const char     *path,
-                           cmol_hparams_t *hparams_out,
-                           size_t         *n_tensors_out);
+cmol_err_t cmol_gguf_peek(const cmol_mmap_t *mmap,
+                           cmol_hparams_t    *hparams_out,
+                           size_t            *n_tensors_out);
 
 /*
  * cmol_gguf_check_supported — reject models the forward pass would run

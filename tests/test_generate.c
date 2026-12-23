@@ -110,6 +110,16 @@ static void test_step_null_args(void) {
     CHECK(cmol_session_rewind(NULL, 0) == CMOL_ERR_ARGS, "rewind: NULL session");
 }
 
+static void test_load_buffer_args(void) {
+    printf("\n[cmol_load_buffer args]\n");
+    static const uint32_t junk[8] = { 1, 2, 3 };
+    cmol_err_t err = CMOL_OK;
+    CHECK(!cmol_load_buffer(NULL, 0, NULL, 0, NULL, &err) && err == CMOL_ERR_ARGS, "NULL buffer");
+    CHECK(!cmol_load_buffer(junk, sizeof junk, NULL, 0, NULL, &err) && err == CMOL_ERR_INVALID, "not a GGUF");
+    CHECK(!cmol_load_buffer(junk, sizeof junk, NULL, 0, NULL, NULL), "err may be NULL");
+    CHECK(cmol_arena_estimate_buffer(junk, sizeof junk, NULL) == 0, "estimate: 0 on error");
+}
+
 static void test_arena_estimate_null(void) {
     printf("\n[cmol_arena_estimate guards]\n");
     size_t n = cmol_arena_estimate(NULL, NULL);
@@ -598,6 +608,61 @@ static void live_test_ctx_full(cmol_model_t *m) {
     cmol_session_release(s);
 }
 
+static void live_test_load_buffer(const char *path, cmol_model_t *m) {
+    printf("\n[Live: cmol_load_buffer]\n");
+    if (!m) { printf("  SKIP  (no model)\n"); return; }
+
+    FILE *f = fopen(path, "rb");
+    long  size = 0;
+    if (f && fseek(f, 0, SEEK_END) == 0) size = ftell(f);
+    char *gguf = size > 0 ? (char *)malloc((size_t)size) : NULL;
+    if (!gguf) { FAIL("read model file"); if (f) fclose(f); return; }
+    rewind(f);
+    CHECK(fread(gguf, 1, (size_t)size, f) == (size_t)size, "read model file");
+    fclose(f);
+
+    cmol_config_t cfg = CMOL_DEFAULT_CONFIG;
+    cfg.max_ctx      = 128;
+    cfg.max_sessions = 1;
+
+    cmol_gen_params_t p = CMOL_DEFAULT_PARAMS;
+    p.temperature    = 0.0f;
+    p.max_new_tokens = 8;
+
+    collect_ctx_t want; memset(&want, 0, sizeof want);
+    cmol_session_t *s = cmol_session_acquire(m);
+    cmol_generate(s, "Hello", &p, collect_cb, &want);
+    cmol_session_release(s);
+
+    size_t need = cmol_arena_estimate_buffer(gguf, (size_t)size, &cfg);
+    CHECK(need > 0 && need == cmol_arena_estimate(path, &cfg), "same estimate as from the path");
+
+    /* off by one: the worst case the estimate has to cover */
+    char *block = (char *)malloc(need + 1), *work = block + 1;
+    cmol_err_t err;
+    int own;
+    memset(block, 0xA5, need + 1);
+    for (own = 0; own < 2; own++) {
+        cmol_model_t *b = cmol_load_buffer(gguf, (size_t)size, own ? NULL : work,
+                                           own ? 0 : need, &cfg, &err);
+        CHECK(b && err == CMOL_OK, own ? "loads with its own memory" : "loads into caller's memory");
+        if (!b) continue;
+        collect_ctx_t got; memset(&got, 0, sizeof got);
+        s = cmol_session_acquire(b);
+        cmol_generate(s, "Hello", &p, collect_cb, &got);
+        CHECK(want.len > 0 && strcmp(want.buf, got.buf) == 0, "same reply as cmol_load");
+        cmol_session_release(s);
+        cmol_free(b);
+    }
+    CHECK(!cmol_load_buffer(gguf, (size_t)size, work, need / 2, &cfg, &err) &&
+          err == CMOL_ERR_OOM, "too little memory: OOM");
+    CHECK(!cmol_load_buffer(gguf + 1, (size_t)size - 1, NULL, 0, &cfg, &err) &&
+          err == CMOL_ERR_ARGS, "unaligned file rejected");
+    CHECK(!cmol_load_buffer(gguf, 1000, NULL, 0, &cfg, &err) && err != CMOL_OK, "cut-off file rejected");
+    free(block);
+    free(gguf);
+}
+
 static void live_test_multi_turn(cmol_model_t *m) {
     printf("\n[Live: multi-turn (KV cache accumulation)]\n");
     if (!m) { printf("  SKIP  (no model)\n"); return; }
@@ -638,6 +703,7 @@ int main(void) {
     test_session_null_guards();
     test_generate_null_args();
     test_step_null_args();
+    test_load_buffer_args();
     test_arena_estimate_null();
     test_encode_null_guards();
     test_chatml_format();
@@ -660,6 +726,7 @@ int main(void) {
     live_test_callback_abort(m);
     live_test_session_reset(m);
     live_test_multi_turn(m);
+    live_test_load_buffer(gguf_path, m);
     live_test_step(m);
     live_test_interleave(m);
     live_test_continue(m);

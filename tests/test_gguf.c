@@ -473,10 +473,15 @@ static void test_real_file(const char *path) {
     SECTION("Real GGUF file");
     printf("  model: %s\n\n", path);
 
+    cmol_mmap_t mmap;
+    cmol_err_t e = cmol_mmap_open(path, &mmap);
+    CHECK(e == CMOL_OK, "mmap succeeds");
+    if (e != CMOL_OK) return;
+
     /* peek */
     cmol_hparams_t peek_hp;
     size_t peek_n;
-    cmol_err_t e = cmol_gguf_peek(path, &peek_hp, &peek_n);
+    e = cmol_gguf_peek(&mmap, &peek_hp, &peek_n);
     CHECK(e == CMOL_OK,               "cmol_gguf_peek succeeds");
     CHECK(peek_hp.n_layers > 0,       "peek: n_layers > 0");
     CHECK(peek_hp.d_model > 0,        "peek: d_model > 0");
@@ -489,11 +494,6 @@ static void test_real_file(const char *path) {
            peek_hp.model_max_ctx, peek_n);
 
     /* full parse */
-    cmol_mmap_t mmap;
-    e = cmol_mmap_open(path, &mmap);
-    CHECK(e == CMOL_OK, "mmap succeeds");
-    if (e != CMOL_OK) return;
-
     size_t arena_sz = 32u * 1024 * 1024; /* 32 MB for metadata */
     uint8_t *arena_buf = (uint8_t *)malloc(arena_sz);
     assert(arena_buf);

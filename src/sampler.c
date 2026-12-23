@@ -23,7 +23,9 @@
 #include <math.h>     /* expf               */
 #include <string.h>   /* memcpy             */
 #include <stdlib.h>   /* qsort              */
-#include <time.h>     /* time()             */
+#ifndef CMOL_NO_CLOCK
+#  include <time.h>   /* time()             */
+#endif
 #include <stdint.h>   /* uint64_t, uintptr_t */
 
 /* =========================================================================
@@ -62,8 +64,16 @@ void cmol_rng_seed(uint64_t state[4], unsigned int seed) {
         /* Non-deterministic: XOR time, a counter, and the state pointer. */
         /* 32-bit so the atomic stays lock-free on ARMv6 (no libatomic). */
         static uint32_t g_counter = 0;
+#ifndef CMOL_NO_THREADS
         uint32_t count = __atomic_add_fetch(&g_counter, 1u, __ATOMIC_RELAXED);
+#else
+        uint32_t count = ++g_counter;
+#endif
+#ifndef CMOL_NO_CLOCK
         x  = (uint64_t)time(NULL);
+#else
+        x  = 0;
+#endif
         x ^= count * 6364136223846793005ULL;
         x ^= (uint64_t)(uintptr_t)state;
         if (!x) x = 0xDEADBEEFCAFEBABEULL;

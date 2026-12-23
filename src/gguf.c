@@ -606,19 +606,15 @@ cmol_tensor_t *cmol_gguf_find_tensor(cmol_tensor_t *tensors, int n,
  * cmol_gguf_peek
  * ====================================================================== */
 
-cmol_err_t cmol_gguf_peek(const char     *path,
-                           cmol_hparams_t *hp_out,
-                           size_t         *n_tensors_out) {
-    if (!path || !hp_out || !n_tensors_out) return CMOL_ERR_ARGS;
-
-    cmol_mmap_t mmap;
-    cmol_err_t  err = cmol_mmap_open(path, &mmap);
-    if (err != CMOL_OK) return err;
+cmol_err_t cmol_gguf_peek(const cmol_mmap_t *mmap,
+                           cmol_hparams_t    *hp_out,
+                           size_t            *n_tensors_out) {
+    if (!mmap || !hp_out || !n_tensors_out) return CMOL_ERR_ARGS;
 
     gcur_t c;
-    gcur_init(&c, mmap.data, mmap.size);
+    gcur_init(&c, mmap->data, mmap->size);
 
-    err = CMOL_ERR_INVALID;
+    cmol_err_t err = CMOL_ERR_INVALID;
 
     uint32_t magic   = gcur_u32(&c);
     uint32_t version = gcur_u32(&c);
@@ -718,6 +714,5 @@ cmol_err_t cmol_gguf_peek(const char     *path,
     }
 
 done:
-    cmol_mmap_close(&mmap);
     return err;
 }
