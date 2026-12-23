@@ -71,7 +71,9 @@ def load_hparams(reader):
     d_ffn  = int(field_scalar(reader, p + "feed_forward_length",            2560))
     eps    = float(field_scalar(reader, p + "attention.layer_norm_rms_epsilon", 1e-5))
     freq   = float(field_scalar(reader, p + "rope.freq_base",             100000.0))
-    nrope_interval = int(field_scalar(reader, p + "no_rope_layer_interval",      0))
+    # GGUF files do not record the NoPE interval; llama.cpp hardcodes 4 for smollm3
+    nrope_interval = int(field_scalar(reader, p + "attention.no_rope_layer_interval",
+                                      4 if arch == "smollm3" else 0))
 
     # vocab_size from the embedding tensor shape (GGUF: shape[0]=d, shape[1]=vocab)
     tmap = {t.name: t for t in reader.tensors}

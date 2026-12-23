@@ -189,6 +189,8 @@ cmol_model_t *cmol_load(const char          *gguf_path,
     rc = cmol_gguf_parse(&m->mmap, &m->arena,
                           &m->hparams, &m->tensors, &m->n_tensors,
                           &m->tokenizer);
+    if (rc == CMOL_OK)
+        rc = cmol_gguf_check_supported(&m->hparams, m->tensors, m->n_tensors);
     if (rc != CMOL_OK) {
         cmol_mmap_close(&m->mmap);
         free(buf);

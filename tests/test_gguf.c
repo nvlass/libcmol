@@ -368,6 +368,54 @@ static void test_arch_prefix(void) {
     bb_free(&b);
 }
 
+static void test_smollm3_nope_default(void) {
+    SECTION("smollm3 no-RoPE default");
+    static const char *const archs[2] = { "smollm3", "llama" };
+    static const int         want[2]  = { 4, 0 };
+    int i;
+    for (i = 0; i < 2; i++) {
+        bb_t b; bb_init(&b);
+        bb_u32(&b, 0x46554747u); bb_u32(&b, 3);
+        bb_u64(&b, 0); bb_u64(&b, 1);
+        bb_str(&b, "general.architecture"); bb_u32(&b, 8); bb_str(&b, archs[i]);
+
+        cmol_hparams_t hp; cmol_tokenizer_t tok;
+        cmol_tensor_t *tensors; int n_tensors;
+        cmol_err_t e = parse_bytes(b.buf, b.len, &hp, &tok, &tensors, &n_tensors);
+        CHECK(e == CMOL_OK && hp.no_rope_layer_interval == want[i],
+              i == 0 ? "smollm3 without the key → interval 4"
+                     : "llama without the key → RoPE everywhere");
+        bb_free(&b);
+    }
+}
+
+static cmol_err_t check_with(const char *arch, const char *tensor,
+                             cmol_dtype_t dtype, int key_length, int scaling) {
+    cmol_hparams_t hp; cmol_tensor_t t;
+    memset(&hp, 0, sizeof hp); memset(&t, 0, sizeof t);
+    strncpy(hp.arch, arch, sizeof hp.arch - 1);
+    hp.d_head = 64; hp.key_length = key_length; hp.yarn_factor_x100 = scaling;
+    strncpy(t.name, tensor, sizeof t.name - 1);
+    t.dtype = dtype;
+    return cmol_gguf_check_supported(&hp, &t, 1);
+}
+
+static void test_check_supported(void) {
+    SECTION("cmol_gguf_check_supported");
+    const cmol_err_t no = CMOL_ERR_UNSUPPORTED;
+    const char *q = "blk.12.attn_q.weight";
+    CHECK(check_with("llama",   q, CMOL_DTYPE_Q4_K, 0,  0) == CMOL_OK, "llama accepted");
+    CHECK(check_with("smollm3", q, CMOL_DTYPE_Q8_0, 64, 0) == CMOL_OK, "smollm3 accepted");
+    CHECK(check_with("qwen3",   q, CMOL_DTYPE_Q4_K, 0,  0) == no, "unknown architecture rejected");
+    CHECK(check_with("llama",   q, CMOL_DTYPE_Q4_0, 0,  0) == no, "Q4_0 tensor rejected");
+    CHECK(check_with("llama",   q, (cmol_dtype_t)99, 0, 0) == no, "unknown dtype rejected");
+    CHECK(check_with("llama",   q, CMOL_DTYPE_Q4_K, 128, 0) == no, "custom head size rejected");
+    CHECK(check_with("llama",   q, CMOL_DTYPE_Q4_K, 0, -1) == no, "RoPE scaling rejected");
+    CHECK(check_with("llama", "blk.0.attn_q.bias",  CMOL_DTYPE_F32, 0, 0) == no, "bias rejected");
+    CHECK(check_with("llama", "rope_freqs.weight",  CMOL_DTYPE_F32, 0, 0) == no, "rope_freqs rejected");
+    CHECK(check_with("llama", "blk.x.attn_q.weight", CMOL_DTYPE_F32, 0, 0) == no, "malformed name rejected");
+}
+
 static void test_default_arch(void) {
     SECTION("Default arch fallback (llama.* with no general.architecture)");
     bb_t b; bb_init(&b);
@@ -514,6 +562,8 @@ int main(void) {
     test_merges();
     test_arch_prefix();
     test_default_arch();
+    test_smollm3_nope_default();
+    test_check_supported();
     test_yarn_detection();
 
     const char *model_path = getenv("CMOL_TEST_GGUF");
