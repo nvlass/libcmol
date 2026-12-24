@@ -87,21 +87,17 @@ static void bb_minimal_gguf(bb_t *b) {
 
 #define SCRATCH_SIZE (512 * 1024)
 
+/* Results stay valid until the next call. */
 static cmol_err_t parse_bytes(const uint8_t *data, size_t size,
                                cmol_hparams_t *hp, cmol_tokenizer_t *tok,
                                cmol_tensor_t **tensors, int *n_tensors) {
-    uint8_t      *scratch = (uint8_t *)malloc(SCRATCH_SIZE);
-    cmol_arena_t  arena;
+    static uint64_t scratch[SCRATCH_SIZE / 8];
+    cmol_arena_t    arena;
     cmol_arena_init(&arena, scratch, SCRATCH_SIZE);
 
     cmol_mmap_t mmap = { (void *)(uintptr_t)data, size };
 
-    cmol_err_t err = cmol_gguf_parse(&mmap, &arena, hp, tensors, n_tensors, tok);
-
-    /* Note: scratch is leaked here — tests are short-lived processes */
-    /* In real code, free(scratch) after we're done with the tensors. */
-    (void)scratch; /* suppress warning */
-    return err;
+    return cmol_gguf_parse(&mmap, &arena, hp, tensors, n_tensors, tok);
 }
 
 /* =========================================================================
