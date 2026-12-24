@@ -416,7 +416,10 @@ int cmol_format_chatml_turn(const char *user, char *buf, size_t buf_cap) {
  * sampling the next one.  cmol_generate() is a loop over the two.
  * ====================================================================== */
 
-static void gen_remember(cmol_gen_t *g, int32_t token) {
+static void gen_remember(cmol_gen_t *g, const cmol_tokenizer_t *tok, int32_t token) {
+    /* Markers such as <tool_call> aren't repetition.  Penalised, the model
+     * spells them out with ordinary tokens instead. */
+    if (is_special(tok, token)) return;
     g->repeat_buf[g->repeat_head] = token;
     g->repeat_head = (g->repeat_head + 1) % g->repeat_n;
     if (g->repeat_fill < g->repeat_n) g->repeat_fill++;
@@ -442,6 +445,7 @@ cmol_err_t cmol_begin(cmol_session_t *s, const char *prompt,
         n = cmol_tokenizer_encode(tok, prompt, s->token_buf + carry,
                                   s->token_buf_cap - carry,
                                   tok->add_bos && !carry && s->kvcache.n_tokens == 0);
+        if (n == CMOL_ERR_TRUNC) return CMOL_ERR_CTX_FULL;
         if (n < 0) return (cmol_err_t)n;
     }
     n += carry;
@@ -460,7 +464,7 @@ cmol_err_t cmol_begin(cmol_session_t *s, const char *prompt,
         g->repeat_n = CMOL_REPEAT_BUF;
     g->repeat_head = g->repeat_fill = 0;
     for (i = n > g->repeat_n ? n - g->repeat_n : 0; i < n; i++)
-        gen_remember(g, s->token_buf[i]);
+        gen_remember(g, tok, s->token_buf[i]);
 
     return CMOL_OK;
 }
@@ -514,7 +518,7 @@ int cmol_step(cmol_session_t *s, int32_t *token) {
         return CMOL_STEP_DONE;
     }
 
-    gen_remember(g, next);
+    gen_remember(g, &m->tokenizer, next);
     g->pending = next;
     if (g->n_left > 0) g->n_left--;
     return CMOL_STEP_TOKEN;

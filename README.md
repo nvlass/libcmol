@@ -46,6 +46,24 @@ while ((r = cmol_step(s, &tok)) > 0)          /* at most one model pass per call
 
 `cmol_session_pos()` and `cmol_session_rewind()` go back to an earlier point, so a long system prompt is only read once.
 
+## Chat, tools and thinking
+
+`cmol_chat.h` writes prompts in the model's own format and splits the reply into text, thoughts and tool calls:
+
+```c
+cmol_chat_system(&chat, "You are a grumpy miller.", tools);
+cmol_chat_user(&chat, "Do you have any flour?");
+cmol_chat_begin(&chat, &params);
+while (cmol_chat_step(&chat, &piece) > 0) {
+    if (piece.kind == CMOL_PIECE_TEXT) fputs(piece.text, stdout);
+    if (piece.kind == CMOL_PIECE_CALL) cmol_chat_tool_result(&chat, run_tool(piece.text));
+}
+```
+
+Prefer to parse the stream or write the prompts yourself? Each part can be used alone, or not at all.
+
+**[docs/GUIDE.md](docs/GUIDE.md) is the tutorial**: conversations, tools, controlling thinking, rewinding, raw streams, Python, embedding.
+
 ## Building
 
 ```sh
@@ -68,7 +86,7 @@ include $(CMOL_ROOT)/cmol.mk
 # compile $(CMOL_SRCS) with $(CMOL_CFLAGS), link with $(CMOL_LIBS)
 ```
 
-Files, threads and the clock can each be switched off (`CMOL_FILES=0`, `CMOL_THREADS=0`, `CMOL_CLOCK=0`), or all at once with `CMOL_PLATFORM=none`. With the single header, define `CMOL_NO_FILES`, `CMOL_NO_THREADS` and `CMOL_NO_CLOCK` instead.
+Files, threads and the clock can each be switched off (`CMOL_FILES=0`, `CMOL_THREADS=0`, `CMOL_CLOCK=0`), or all at once with `CMOL_PLATFORM=none`. `CMOL_CHAT=0` leaves out the chat module. With the single header, define `CMOL_NO_FILES`, `CMOL_NO_THREADS`, `CMOL_NO_CLOCK` and `CMOL_NO_CHAT` instead.
 
 `cmol_load_buffer()` loads a model that is already in memory, and can work entirely in memory you supply. [examples/baremetal](examples/baremetal) uses it to run a model on RISC-V with no operating system.
 

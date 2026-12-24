@@ -31,7 +31,7 @@ CMOL_TEST_GGUF=models/SmolLM2-135M-Instruct-Q4_K_M.gguf make test
 
 ```
 platform.c → arena.c → gguf.c → tokenizer.c → quant.c
-           → model.c → attn.c → sampler.c → api.c
+           → model.c → attn.c → sampler.c → api.c → chat.c
 ```
 
 `model.c` **MUST** precede `attn.c`: `attn.c` calls static helpers defined in `model.c`
@@ -164,6 +164,16 @@ Generation: `cmol_generate()` is a loop over `cmol_begin()` + `cmol_step()`; sta
 3. Done on a stop token, `max_new_tokens` (0 = read the prompt only) or full context
 - `gen.pending`: sampled and returned, but not in the KV cache yet. After a cut-short reply the next `cmol_begin()` puts it in front of the prompt. Stop tokens never become pending; `cmol_format_chatml_turn()` writes `<|im_end|>`
 - `cmol_session_rewind()` lowers `kvcache.n_tokens`, ends the run and drops `pending`
+
+### Chat module (`cmol_chat.h`, `chat.c`)
+
+- Uses only the public API; `make test` compiles it alone. `CMOL_CHAT=0` / `CMOL_NO_CHAT` leaves it out
+- Formats are data (`cmol_chat_format_t`). Check a new one against the `tokenizer.chat_template` in the GGUF
+- Models may spell markers with ordinary tokens (`<`, `tool`, `_call`, `>`): match text, not token ids
+- A tool call is collected at the end of the prompt buffer (`prompt.cap` shrinks) so results can be queued meanwhile
+- The repeat penalty skips special tokens, or tool-call markers get spelled out
+- Live tests need prompts with a clear winner: near ties flip between builds (rounding, int8 activations)
+- User docs: `docs/GUIDE.md`; run its code blocks after changing the API
 
 Arena size per session:
 - KV cache: `2 × n_layers × max_ctx × n_kv_heads × d_head × 4` bytes
