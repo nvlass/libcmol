@@ -1148,11 +1148,14 @@ void cmol_matmul_neon(float *out, const void *a, const float *b,
 
 #if defined(__aarch64__)
 
-/* GCC spells AArch64 feature attributes "+feat", clang "feat". */
-#if defined(__clang__)
+/* Up to GCC 13, vdotq_s32 can only be inlined into a function that has all of
+ * armv8.2-a, not just "+dotprod". */
+#if defined(__ARM_FEATURE_DOTPROD)
+#  define NEON_TARGET_DOTPROD
+#elif defined(__clang__)
 #  define NEON_TARGET_DOTPROD __attribute__((target("dotprod")))
 #else
-#  define NEON_TARGET_DOTPROD __attribute__((target("+dotprod")))
+#  define NEON_TARGET_DOTPROD __attribute__((target("arch=armv8.2-a+dotprod")))
 #endif
 
 NEON_DEFINE_INT_KERNEL(sdot, NEON_TARGET_DOTPROD, vdotq_s32)
