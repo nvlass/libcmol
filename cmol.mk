@@ -15,6 +15,8 @@
 #                     libcmol from one thread at a time
 #   CMOL_CLOCK   1/0  time() for seed = 0.  Off: pass your own random seed, or
 #                     replies repeat after every restart
+#   CMOL_CHAT    1/0  chat, tool-call and thinking formats (cmol_chat.h).  On
+#                     by default on every platform
 # A switched-off feature adds -DCMOL_NO_<FEATURE>; the same defines work with
 # the single header.
 #
@@ -40,6 +42,7 @@ endif
 CMOL_FILES   ?= $(_CMOL_DEFAULT)
 CMOL_THREADS ?= $(_CMOL_DEFAULT)
 CMOL_CLOCK   ?= $(_CMOL_DEFAULT)
+CMOL_CHAT    ?= 1
 
 CMOL_SRCS   := $(_CMOL_PREFIX)src/cmol.c
 CMOL_DEPS   := $(wildcard $(_CMOL_PREFIX)src/*.c $(_CMOL_PREFIX)src/*.h $(_CMOL_PREFIX)include/*.h)
@@ -48,6 +51,9 @@ CMOL_LIBS   := -lm
 
 ifneq ($(CMOL_FILES),1)
   CMOL_CFLAGS += -DCMOL_NO_FILES
+endif
+ifneq ($(CMOL_CHAT),1)
+  CMOL_CFLAGS += -DCMOL_NO_CHAT
 endif
 ifneq ($(CMOL_CLOCK),1)
   CMOL_CFLAGS += -DCMOL_NO_CLOCK

@@ -28,7 +28,11 @@ SOURCES = [
     "src/attn.c",
     "src/sampler.c",
     "src/api.c",
+    "src/chat.c",
 ]
+
+# Left out when the given macro is defined.
+OPTIONAL = {"src/chat.c": "CMOL_NO_CHAT"}
 
 # Internal headers folded into the implementation block.
 INTERNAL_HEADERS = [
@@ -99,6 +103,10 @@ def main() -> None:
     out.write(api_text.rstrip())
     out.write("\n\n")
 
+    out.write("#ifndef CMOL_NO_CHAT\n\n")
+    out.write(strip_file(ROOT / "include" / "cmol_chat.h"))
+    out.write("\n\n#endif /* CMOL_NO_CHAT */\n\n")
+
     # ── Implementation block ─────────────────────────────────────────────
     out.write("#ifdef CMOL_IMPLEMENTATION\n\n")
 
@@ -119,7 +127,11 @@ def main() -> None:
             print(f"warning: {src} not found, skipping", file=sys.stderr)
             continue
         out.write(f"/* ===== {src} ===== */\n")
+        if src in OPTIONAL:
+            out.write(f"#ifndef {OPTIONAL[src]}\n")
         out.write(strip_file(path))
+        if src in OPTIONAL:
+            out.write(f"\n#endif /* {OPTIONAL[src]} */")
         out.write("\n\n")
 
     out.write("#endif /* CMOL_IMPLEMENTATION */\n\n")

@@ -1,0 +1,464 @@
+/*
+ * chat.c — chat, tool-call and thinking formats
+ *
+ * Included by src/cmol.c, but uses only the public API: it must also compile
+ * on its own with nothing but include/ (checked by `make test`).
+ */
+
+#include "../include/cmol_chat.h"
+
+#include <string.h>
+
+#define CHATML_TURNS                 \
+    .turn_open  = "<|im_start|>",    \
+    .turn_text  = "\n",              \
+    .turn_close = "<|im_end|>\n"
+
+const cmol_chat_format_t cmol_format_plain = { CHATML_TURNS };
+
+/* Text taken from the chat template in Qwen3's GGUF files. */
+const cmol_chat_format_t cmol_format_qwen3 = {
+    CHATML_TURNS,
+    .tools_open   = "# Tools\n\n"
+                    "You may call one or more functions to assist with the user query.\n\n"
+                    "You are provided with function signatures within <tools></tools> XML tags:\n"
+                    "<tools>\n",
+    .tools_close  = "\n</tools>\n\n"
+                    "For each function call, return a json object with function name and "
+                    "arguments within <tool_call></tool_call> XML tags:\n"
+                    "<tool_call>\n"
+                    "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
+                    "</tool_call>",
+    .result_open  = "<tool_response>\n",
+    .result_close = "\n</tool_response>",
+    .call_open    = "<tool_call>",
+    .call_close   = "</tool_call>",
+    .think_open   = "<think>",
+    .think_close  = "</think>",
+    .think_skip   = "<think>\n\n</think>\n\n",
+    .think_stop   = "\n</think>\n\n",
+};
+
+static int is_one_token(cmol_model_t *m, const char *s) {
+    int32_t     ids[4];
+    int         n = cmol_encode(m, s, ids, 4);
+    const char *last;
+    if (n < 1 || n > 2) return 0; /* 2: some models put BOS in front */
+    last = cmol_decode_token(m, ids[n - 1]);
+    return last && strcmp(last, s) == 0;
+}
+
+const cmol_chat_format_t *cmol_chat_detect(cmol_model_t *m) {
+    const cmol_chat_format_t *q = &cmol_format_qwen3;
+    if (!m || !is_one_token(m, "<|im_start|>") || !is_one_token(m, "<|im_end|>"))
+        return NULL;
+    if (is_one_token(m, q->call_open)  && is_one_token(m, q->call_close) &&
+        is_one_token(m, q->think_open) && is_one_token(m, q->think_close))
+        return q;
+    return &cmol_format_plain;
+}
+
+/* =========================================================================
+ * Writing prompts
+ * ====================================================================== */
+
+enum { TURN_NONE, TURN_REPLY, TURN_RESULTS };
+
+void cmol_prompt_init(cmol_prompt_t *p, const cmol_chat_format_t *fmt,
+                      char *buf, size_t cap) {
+    p->fmt  = fmt;
+    p->buf  = buf;
+    p->cap  = cap;
+    p->turn = TURN_NONE;
+    cmol_prompt_clear(p);
+}
+
+void cmol_prompt_clear(cmol_prompt_t *p) {
+    p->len = 0;
+    if (p->cap > 0) p->buf[0] = '\0';
+}
+
+/* Text that doesn't fit is only counted; put_end() then undoes the message. */
+static void put_n(cmol_prompt_t *p, const char *s, size_t n) {
+    if (p->len + n < p->cap) memcpy(p->buf + p->len, s, n);
+    p->len += n;
+}
+
+static void put(cmol_prompt_t *p, const char *s) {
+    if (s) put_n(p, s, strlen(s));
+}
+
+static cmol_err_t put_end(cmol_prompt_t *p, const cmol_prompt_t *before) {
+    if (p->len >= p->cap) {
+        *p = *before;
+        if (p->cap > 0) p->buf[p->len] = '\0';
+        return CMOL_ERR_TRUNC;
+    }
+    p->buf[p->len] = '\0';
+    return CMOL_OK;
+}
+
+static int starts_with(const char *s, const char *prefix) {
+    return prefix && *prefix && strncmp(s, prefix, strlen(prefix)) == 0;
+}
+
+/* "<tool_response>\n" and similar: compare without surrounding newlines. */
+static int starts_with_tag(const char *s, const char *tag) {
+    size_t n;
+    if (!tag) return 0;
+    tag += strspn(tag, "\n");
+    n    = strcspn(tag, "\n");
+    return n > 0 && strncmp(s, tag, n) == 0;
+}
+
+static void put_untrusted(cmol_prompt_t *p, const char *s) {
+    const cmol_chat_format_t *f = p->fmt;
+    for (; *s; s++) {
+        put_n(p, s, 1);
+        if (*s == '<' && (s[1] == '|' ||
+                starts_with(s, f->turn_open)       || starts_with_tag(s, f->turn_close) ||
+                starts_with_tag(s, f->result_open) || starts_with_tag(s, f->result_close) ||
+                starts_with(s, f->call_open)       || starts_with(s, f->call_close) ||
+                starts_with(s, f->think_open)      || starts_with(s, f->think_close)))
+            put_n(p, " ", 1);
+    }
+}
+
+static void close_turn(cmol_prompt_t *p) {
+    if (p->turn != TURN_NONE) put(p, p->fmt->turn_close);
+    p->turn = TURN_NONE;
+}
+
+static void open_turn(cmol_prompt_t *p, const char *role) {
+    close_turn(p);
+    put(p, p->fmt->turn_open);
+    put(p, role);
+    put(p, p->fmt->turn_text);
+}
+
+cmol_err_t cmol_prompt_system(cmol_prompt_t *p, const char *text, const char *tools) {
+    cmol_prompt_t before = *p;
+    size_t        n;
+    if (!text) text = "";
+    if (!tools) tools = "";
+    if (*tools && !p->fmt->tools_open) return CMOL_ERR_UNSUPPORTED;
+    if (!*text && !*tools) return CMOL_OK;
+
+    open_turn(p, "system");
+    put(p, text);
+    if (*tools) {
+        if (*text) put(p, "\n\n");
+        put(p, p->fmt->tools_open);
+        for (n = strlen(tools); n > 0 && tools[n - 1] == '\n'; n--) {}
+        put_n(p, tools, n);
+        put(p, p->fmt->tools_close);
+    }
+    put(p, p->fmt->turn_close);
+    return put_end(p, &before);
+}
+
+cmol_err_t cmol_prompt_user(cmol_prompt_t *p, const char *text) {
+    cmol_prompt_t before = *p;
+    if (!text) return CMOL_ERR_ARGS;
+    open_turn(p, "user");
+    put_untrusted(p, text);
+    put(p, p->fmt->turn_close);
+    return put_end(p, &before);
+}
+
+cmol_err_t cmol_prompt_assistant(cmol_prompt_t *p, const char *text) {
+    cmol_prompt_t before = *p;
+    if (!text) return CMOL_ERR_ARGS;
+    open_turn(p, "assistant");
+    put(p, text);
+    put(p, p->fmt->turn_close);
+    return put_end(p, &before);
+}
+
+cmol_err_t cmol_prompt_tool_result(cmol_prompt_t *p, const char *text) {
+    cmol_prompt_t before = *p;
+    if (!text) return CMOL_ERR_ARGS;
+    if (!p->fmt->result_open) return CMOL_ERR_UNSUPPORTED;
+    /* Consecutive results share one turn, which stays open for the next. */
+    if (p->turn == TURN_RESULTS) put(p, "\n");
+    else                         open_turn(p, "user");
+    put(p, p->fmt->result_open);
+    put_untrusted(p, text);
+    put(p, p->fmt->result_close);
+    p->turn = TURN_RESULTS;
+    return put_end(p, &before);
+}
+
+cmol_err_t cmol_prompt_reply(cmol_prompt_t *p, int think) {
+    cmol_prompt_t before = *p;
+    open_turn(p, "assistant");
+    if (!think) put(p, p->fmt->think_skip);
+    p->turn = TURN_REPLY;
+    return put_end(p, &before);
+}
+
+/* =========================================================================
+ * Labelling output
+ * ====================================================================== */
+
+void cmol_split_init(cmol_split_t *sp, const cmol_chat_format_t *fmt) {
+    sp->fmt    = fmt;
+    sp->kind   = CMOL_PIECE_TEXT;
+    sp->next   = 0;
+    sp->trim   = 1;
+    sp->exact  = 0;
+    sp->n_hold = 0;
+    sp->in     = "";
+}
+
+/* Compare the first n bytes of s with the markers that can occur here.
+ * Returns the kind of text that follows a complete marker, -1 if s may still
+ * become one, 0 if not.  `any`: consider every marker. */
+static int match_marker(const cmol_split_t *sp, const char *s, size_t n, int any) {
+    const cmol_chat_format_t *f = sp->fmt;
+    const struct { const char *marker; int next, here; } all[] = {
+        { f->think_open,  CMOL_PIECE_THINK, sp->kind == CMOL_PIECE_TEXT },
+        { f->call_open,   CMOL_PIECE_CALL,  sp->kind == CMOL_PIECE_TEXT },
+        { f->think_close, CMOL_PIECE_TEXT,  sp->kind != CMOL_PIECE_CALL },
+        { f->call_close,  CMOL_PIECE_TEXT,  sp->kind != CMOL_PIECE_THINK },
+    };
+    int i, maybe = 0;
+    for (i = 0; i < 4; i++) {
+        if (!all[i].marker || !(any || all[i].here)) continue;
+        if (strncmp(s, all[i].marker, n) != 0) continue;
+        if (all[i].marker[n] == '\0') return all[i].next;
+        maybe = -1;
+    }
+    return maybe;
+}
+
+void cmol_split_feed(cmol_split_t *sp, const char *text) {
+    size_t n = strlen(text);
+    int    k = n ? match_marker(sp, text, n, 1) : 0;
+    /* The marker's own token counts everywhere: a model may, for instance,
+     * call a tool without closing its thoughts.  Spelled out, it may just be
+     * thinking about the marker. */
+    sp->exact = k > 0 ? k : 0;
+    sp->in    = sp->exact ? "" : text;
+}
+
+static int split_out(cmol_split_t *sp, const char **text, size_t n, int kind) {
+    sp->out[n] = '\0';
+    *text      = sp->out;
+    return n ? kind : 0;
+}
+
+int cmol_split_end(cmol_split_t *sp, const char **text) {
+    size_t n = (size_t)sp->n_hold;
+    memcpy(sp->out, sp->hold, n);
+    sp->n_hold = 0;
+    return split_out(sp, text, n, sp->kind);
+}
+
+int cmol_split_next(cmol_split_t *sp, const char **text) {
+    size_t n = 0;
+
+    if (sp->exact && sp->n_hold) return cmol_split_end(sp, text);
+    if (sp->exact) { sp->next = sp->exact; sp->exact = 0; }
+
+    while (n < sizeof sp->out - sizeof sp->hold) {
+        if (sp->next) {
+            int was = sp->kind;
+            if (n) break; /* first return the text before the marker */
+            sp->kind = sp->next;
+            sp->next = 0;
+            sp->trim = 1;
+            if (was == CMOL_PIECE_CALL) {
+                split_out(sp, text, 0, 0);
+                return CMOL_PIECE_CALL_END;
+            }
+        }
+        if (!*sp->in) break;
+        if (sp->trim && !sp->n_hold && *sp->in == '\n') { sp->in++; continue; }
+
+        sp->hold[sp->n_hold++] = *sp->in++;
+        while (sp->n_hold) {
+            int k = match_marker(sp, sp->hold, (size_t)sp->n_hold, 0);
+            if (k > 0) { sp->next = k; sp->n_hold = 0; }
+            if (k < 0 && sp->n_hold < (int)sizeof sp->hold) break;
+            if (k > 0) break;
+            sp->out[n++] = sp->hold[0];
+            sp->trim     = 0;
+            memmove(sp->hold, sp->hold + 1, (size_t)--sp->n_hold);
+        }
+    }
+    return split_out(sp, text, n, sp->kind);
+}
+
+/* =========================================================================
+ * Whole conversations
+ * ====================================================================== */
+
+size_t cmol_chat_sizeof(void) { return sizeof(cmol_chat_t); }
+
+cmol_err_t cmol_chat_init(cmol_chat_t *c, cmol_model_t *m, cmol_session_t *s,
+                          const cmol_chat_format_t *fmt, char *buf, size_t cap) {
+    if (!c || !m || !s || !buf || cap == 0) return CMOL_ERR_ARGS;
+    if (!fmt) fmt = cmol_chat_detect(m);
+    if (!fmt) return CMOL_ERR_UNSUPPORTED;
+
+    memset(c, 0, sizeof *c);
+    c->model       = m;
+    c->session     = s;
+    c->think_limit = -1;
+    c->cap         = cap;
+    cmol_prompt_init(&c->prompt, fmt, buf, cap);
+    cmol_split_init(&c->split, fmt);
+    return CMOL_OK;
+}
+
+cmol_err_t cmol_chat_system(cmol_chat_t *c, const char *text, const char *tools) {
+    return cmol_prompt_system(&c->prompt, text, tools);
+}
+
+cmol_err_t cmol_chat_user(cmol_chat_t *c, const char *text) {
+    return cmol_prompt_user(&c->prompt, text);
+}
+
+cmol_err_t cmol_chat_tool_result(cmol_chat_t *c, const char *text) {
+    return cmol_prompt_tool_result(&c->prompt, text);
+}
+
+int cmol_chat_pending(const cmol_chat_t *c) { return c->prompt.len > 0; }
+
+void cmol_chat_think_limit(cmol_chat_t *c, int n) { c->think_limit = n; }
+
+/* A tool call is collected at the end of the prompt buffer, and prompt.cap
+ * lowered to match, so that results can be queued in front of it meanwhile. */
+static cmol_err_t collect_call(cmol_chat_t *c, const char *text) {
+    cmol_prompt_t *p    = &c->prompt;
+    size_t         n    = strlen(text);
+    size_t         need = c->call_len ? n : n + 1;
+    if (p->len + need >= p->cap) return CMOL_ERR_TRUNC;
+    memmove(p->buf + p->cap - need, p->buf + p->cap, c->call_len);
+    p->cap -= need;
+    memcpy(p->buf + p->cap + c->call_len, text, n);
+    c->call_len += n;
+    p->buf[p->cap + c->call_len] = '\0';
+    return CMOL_OK;
+}
+
+static const char *finish_call(cmol_chat_t *c) {
+    char  *call = c->prompt.buf + c->prompt.cap;
+    size_t n    = c->call_len;
+    c->call_done = 1;
+    if (n == 0) return "";
+    while (n > 0 && call[n - 1] == '\n') n--;
+    call[n] = '\0';
+    return call;
+}
+
+static void drop_call(cmol_chat_t *c) {
+    c->prompt.cap = c->cap;
+    c->call_len   = 0;
+    c->call_done  = 0;
+}
+
+cmol_err_t cmol_chat_begin(cmol_chat_t *c, const cmol_gen_params_t *params) {
+    static const cmol_gen_params_t def = CMOL_DEFAULT_PARAMS;
+    cmol_prompt_t before;
+    cmol_err_t    err;
+
+    drop_call(c);
+    before    = c->prompt;
+    c->params = params ? *params : def;
+    if (c->params.max_new_tokens != 0) {
+        err = cmol_prompt_reply(&c->prompt, c->think_limit != 0);
+    } else {
+        close_turn(&c->prompt); /* so that cmol_chat_rewind can return here */
+        err = put_end(&c->prompt, &before);
+    }
+    if (err == CMOL_OK)
+        err = cmol_begin(c->session, c->prompt.buf, &c->params);
+    if (err != CMOL_OK) {
+        c->prompt = before;
+        c->prompt.buf[c->prompt.len] = '\0';
+        return err;
+    }
+
+    cmol_prompt_clear(&c->prompt);
+    cmol_split_init(&c->split, c->prompt.fmt);
+    c->n_left    = c->params.max_new_tokens;
+    c->n_think   = 0;
+    c->ended     = 0;
+    c->end_token = -1;
+    return CMOL_OK;
+}
+
+/* Close the thinking part ourselves and let the model go on from there. */
+static cmol_err_t stop_thinking(cmol_chat_t *c) {
+    cmol_err_t err;
+    c->params.max_new_tokens = c->n_left;
+    err = cmol_begin(c->session, c->prompt.fmt->think_stop, &c->params);
+    /* No room for the marker: the context ends in a moment. */
+    if (err == CMOL_ERR_CTX_FULL) return CMOL_OK;
+    if (err == CMOL_OK) cmol_split_init(&c->split, c->prompt.fmt);
+    return err;
+}
+
+int cmol_chat_step(cmol_chat_t *c, cmol_chat_piece_t *piece) {
+    cmol_err_t err = CMOL_OK;
+    int        kind, r, stop = 0;
+
+    piece->kind  = CMOL_PIECE_NONE;
+    piece->token = -1;
+    piece->text  = "";
+    if (c->call_done) drop_call(c);
+
+    kind = cmol_split_next(&c->split, &piece->text);
+    if (!kind && !c->ended) {
+        r = cmol_step(c->session, &piece->token);
+        if (r < 0 || r == CMOL_STEP_PROMPT) return r;
+        if (r == CMOL_STEP_TOKEN) {
+            const char *text = cmol_decode_token(c->model, piece->token);
+            cmol_split_feed(&c->split, text ? text : "");
+            kind = cmol_split_next(&c->split, &piece->text);
+            if (c->n_left > 0) c->n_left--;
+            stop = c->split.kind == CMOL_PIECE_THINK && !c->split.next &&
+                   c->think_limit >= 0 && ++c->n_think > c->think_limit &&
+                   c->n_left != 0 && c->prompt.fmt->think_stop;
+        } else {
+            c->ended     = 1;
+            c->end_token = piece->token;
+            piece->token = -1;
+            kind = cmol_split_end(&c->split, &piece->text);
+        }
+    }
+    if (!kind && c->ended) {
+        piece->token = c->end_token;
+        return CMOL_STEP_DONE;
+    }
+
+    if (kind == CMOL_PIECE_CALL) {
+        err         = collect_call(c, piece->text);
+        piece->text = "";
+        kind        = CMOL_PIECE_NONE;
+        if (err != CMOL_OK) {
+            drop_call(c);
+            cmol_split_init(&c->split, c->prompt.fmt);
+            c->ended = 1;
+        }
+    } else if (kind == CMOL_PIECE_CALL_END) {
+        piece->text = finish_call(c);
+        kind        = *piece->text ? CMOL_PIECE_CALL : CMOL_PIECE_NONE;
+    }
+    piece->kind = kind;
+    if (stop) err = stop_thinking(c);
+    return err == CMOL_OK ? CMOL_STEP_TOKEN : (int)err;
+}
+
+cmol_err_t cmol_chat_rewind(cmol_chat_t *c, int pos) {
+    cmol_err_t err = cmol_session_rewind(c->session, pos);
+    if (err != CMOL_OK) return err;
+    drop_call(c);
+    cmol_prompt_clear(&c->prompt);
+    c->prompt.turn = TURN_NONE;
+    cmol_split_init(&c->split, c->prompt.fmt);
+    c->ended = 0;
+    return CMOL_OK;
+}
