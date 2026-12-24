@@ -428,25 +428,38 @@ static void live_test_repeat_window(cmol_model_t *m) {
     printf("\n[Live: repeat_last_n bounds the penalty window]\n");
     if (!m) { printf("  SKIP  (no model)\n"); return; }
 
+    /* With a penalty this large, no token inside the window can be chosen.
+     * Comparing texts instead would depend on how the CPU rounds. */
     static const int windows[2] = { 1, 128 };
-    collect_ctx_t ctx[2];
-    int i;
+    int adjacent[2] = {0}, repeats[2] = {0}, count[2] = {0};
+    int i, j, r;
 
-    memset(ctx, 0, sizeof ctx);
     for (i = 0; i < 2; i++) {
+        int32_t ids[40], tok;
+        int     n = 0;
         cmol_gen_params_t p = CMOL_DEFAULT_PARAMS;
         p.temperature    = 0.0f;
         p.max_new_tokens = 40;
-        p.repeat_penalty = 1.5f;
+        p.repeat_penalty = 1000.0f;
         p.repeat_last_n  = windows[i];
 
         cmol_session_t *s = cmol_session_acquire(m);
         if (!s) { FAIL("acquire session"); return; }
-        cmol_generate(s, "Hello", &p, collect_cb, &ctx[i]);
+        cmol_begin(s, "Count: one, two, one, two, one, two,", &p);
+        while ((r = cmol_step(s, &tok)) > 0) {
+            if (r != CMOL_STEP_TOKEN) continue;
+            for (j = 0; j < n; j++) repeats[i] += ids[j] == tok;
+            adjacent[i] += n > 0 && ids[n - 1] == tok;
+            ids[n++] = tok;
+        }
+        count[i] = n;
         cmol_session_release(s);
     }
-    CHECK(strcmp(ctx[0].buf, ctx[1].buf) != 0,
-          "windows of 1 and 128 give different output");
+    printf("         window 1: %d tokens, %d repeats; window 128: %d tokens, %d repeats\n",
+           count[0], repeats[0], count[1], repeats[1]);
+    CHECK(count[0] > 5 && adjacent[0] == 0 && repeats[0] > 0,
+          "window of 1 only prevents immediate repeats");
+    CHECK(count[1] > 5 && repeats[1] == 0, "window of 128 prevents all repeats");
 }
 
 /* Run begin/step to the end; returns the number of tokens, or an error. */
