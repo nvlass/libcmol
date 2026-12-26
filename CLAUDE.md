@@ -36,7 +36,7 @@ CMOL_TEST_GGUF=models/SmolLM2-135M-Instruct-Q4_K_M.gguf make test
 
 ```
 platform.c → arena.c → gguf.c → tokenizer.c → quant.c
-           → model.c → attn.c → sampler.c → api.c → save.c → chat.c
+           → model.c → attn.c → sampler.c → grammar.c → api.c → save.c → chat.c
 ```
 
 `model.c` **MUST** precede `attn.c`: `attn.c` calls static helpers defined in `model.c`
@@ -176,6 +176,14 @@ Generation: `cmol_generate()` is a loop over `cmol_begin()` + `cmol_step()`; sta
 3. Done on a stop token, `max_new_tokens` (0 = read the prompt only) or full context
 - `gen.pending`: sampled and returned, but not in the KV cache yet. After a cut-short reply the next `cmol_begin()` puts it in front of the prompt. Stop tokens never become pending; `cmol_format_chatml_turn()` writes `<|im_end|>`
 - `cmol_session_rewind()` lowers `kvcache.n_tokens`, ends the run and drops `pending`
+
+### Grammars (`grammar.c`)
+
+- Compiled into the caller's buffer; matching works on UTF-8 bytes with a set of stacks (`cmol_grammar_state_t`)
+- Special tokens match only quoted text, never a `[class]`, so `<|im_end|>` can't appear inside a JSON string
+- `gen_sample_allowed()` (`api.c`) tries the best tokens first and checks the whole vocabulary last
+- `cmol_chat_call_grammar()` wraps the caller's `root` with the optional end marker and is only in force inside a call
+- A grammar in force is session state: reset, rewind and load must end it
 
 ### Saved sessions (`save.c`)
 

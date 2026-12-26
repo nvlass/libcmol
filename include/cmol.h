@@ -390,6 +390,66 @@ size_t cmol_arena_estimate_buffer(const void *gguf, size_t gguf_size,
                                   const cmol_config_t *cfg);
 
 /* =========================================================================
+ * Grammars: replies in a given form
+ *
+ * A grammar in llama.cpp's GBNF notation limits what a model can write, for
+ * instance to valid JSON with the right field names:
+ *
+ *   root ::= "{\"mood\": \"" mood "\", \"gold\": " [0-9]{1,3} "}"
+ *   mood ::= "happy" | "grumpy"
+ *
+ * It decides the form, not whether the content is right: a model that knows
+ * no fitting answer still gives one.  Leave it a way out, such as "unknown".
+ * See docs/GUIDE.md.
+ * ====================================================================== */
+
+typedef struct cmol_grammar cmol_grammar_t;
+
+/*
+ * cmol_grammar_compile — prepare a grammar for use.
+ *
+ *   rules    — GBNF text.  Token references (<[1000]>) aren't supported
+ *   more     — further rules, or NULL.  May refer to `rules` and vice versa
+ *   start    — the rule a reply has to match; NULL = "root"
+ *   buf, cap — memory for the result, which must outlive its use: 8 KB does for
+ *              a handful of tools
+ *   msg      — receives what is wrong, e.g. "line 3: ::= expected"; may be NULL
+ *
+ * Returns NULL if something is wrong.  The result lies in `buf`; it doesn't
+ * refer to the texts, and any number of sessions can use it at the same time.
+ */
+const cmol_grammar_t *cmol_grammar_compile(const char *rules, const char *more,
+                                           const char *start, void *buf, size_t cap,
+                                           char *msg, size_t msg_cap);
+
+/* Check a text: does the grammar match all of it, could it be the start of a
+ * match, or neither?  Needs no model. */
+#define CMOL_MATCH_NO    0
+#define CMOL_MATCH_START 1
+#define CMOL_MATCH_FULL  2
+int cmol_grammar_match(const cmol_grammar_t *g, const char *text);
+
+/*
+ * cmol_session_constrain — from the next generated token on, only write what
+ * the grammar allows, and end the reply when it is complete.
+ *
+ *   g      — NULL = write freely again
+ *   so_far — text the model has already written that belongs to the match, or
+ *            NULL
+ *
+ * Can be called at any time, also in the middle of a reply.  cmol_begin leaves
+ * it alone: call this again for every reply that should start a new match.
+ * Reset, rewind, load and acquire end it.
+ *
+ * Returns CMOL_ERR_ARGS if the grammar doesn't allow `so_far`; the session then
+ * writes freely.  A reply cut short by max_new_tokens is an incomplete match.
+ * Special tokens such as <tool_call> are only written where the grammar has
+ * them in quotes.
+ */
+cmol_err_t cmol_session_constrain(cmol_session_t *s, const cmol_grammar_t *g,
+                                  const char *so_far);
+
+/* =========================================================================
  * ChatML prompt formatting helpers  (SmolLM2 / SmolLM3 style)
  *
  * These are pure string utilities — no model handle required.

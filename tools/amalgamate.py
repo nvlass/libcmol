@@ -27,6 +27,7 @@ SOURCES = [
     "src/model.c",   # MUST precede attn.c — attn.c calls helpers defined here
     "src/attn.c",
     "src/sampler.c",
+    "src/grammar.c",
     "src/api.c",
     "src/save.c",
     "src/chat.c",
@@ -38,6 +39,7 @@ OPTIONAL = {"src/chat.c": "CMOL_NO_CHAT"}
 # Internal headers folded into the implementation block.
 INTERNAL_HEADERS = [
     "src/platform.h",
+    "src/grammar.h",  # cmol_internal.h uses its types
     "src/cmol_internal.h",
     "src/arena.h",
     "src/gguf.h",

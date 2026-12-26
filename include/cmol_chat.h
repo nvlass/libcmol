@@ -199,6 +199,8 @@ typedef struct {
     size_t            call_len;
     int               call_done;
     int               has_tools;
+    const cmol_grammar_t *call_grammar;
+    int               constrained;  /* 1 = by call_grammar, -1 = didn't fit */
 } cmol_chat_t;
 
 /*
@@ -221,6 +223,21 @@ int cmol_chat_pending(const cmol_chat_t *c);
 /* Thinking tokens allowed per reply: -1 = no limit (default), 0 = don't think.
  * No effect on models that don't think. */
 void cmol_chat_think_limit(cmol_chat_t *c, int n);
+
+/*
+ * Only allow tool calls that fit a grammar (see cmol_grammar_compile), so that
+ * they are always valid JSON with existing names.  Text and thinking stay free,
+ * and so does the choice whether to call a tool, and which.
+ *
+ *   rules     — `root` is one call, without the markers around it, such as
+ *               {"name": "get_time", "arguments": {}}.  NULL = no grammar
+ *   buf, cap, msg, msg_cap — as for cmol_grammar_compile
+ *
+ * Stays in force until changed.  A call cut short by max_new_tokens is still
+ * dropped.  CMOL_ERR_INVALID: the grammar is wrong, see `msg`.
+ */
+cmol_err_t cmol_chat_call_grammar(cmol_chat_t *c, const char *rules,
+                                  void *buf, size_t cap, char *msg, size_t msg_cap);
 
 /*
  * Send the queued messages and start a reply.  With max_new_tokens = 0 the
@@ -246,7 +263,7 @@ cmol_err_t cmol_chat_rewind(cmol_chat_t *c, int pos);
  * cmol_session_save / _load for a conversation: also remembers whose turn it is
  * and whether there are tools.  Load into a chat set up with cmol_chat_init and
  * the same format; anything queued is dropped.  Not saved: the format, the
- * thinking limit, unread messages.
+ * grammar, the thinking limit, unread messages.
  *
  * Same errors as the session functions.  save returns CMOL_ERR_ARGS if messages
  * are queued: read them first, with max_new_tokens = 0 if need be.

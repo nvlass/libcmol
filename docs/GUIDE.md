@@ -7,6 +7,7 @@ How to hold a conversation with a small model, give it tools, and control how it
 - [What libcmol does, and what is up to you](#what-libcmol-does-and-what-is-up-to-you)
 - [Level 1: conversations](#level-1-conversations)
 - [Tools](#tools)
+- [Grammars: replies in a fixed form](#grammars-replies-in-a-fixed-form)
 - [Thinking](#thinking)
 - [Rewinding: one character, many visitors](#rewinding-one-character-many-visitors)
 - [Saving: skip the reading after a restart](#saving-skip-the-reading-after-a-restart)
@@ -176,6 +177,80 @@ do {
 - Give every tool a `description`, and say in the system message when to use it. The one system message that worked without thinking was the detailed one in `miller.c`.
 
 Text from users and tools can't pose as a system message: `<|im_end|>` in it becomes `< |im_end|>`. This doesn't stop a player from *persuading* the model, so keep the rules that matter in your tool code.
+
+## Grammars: replies in a fixed form
+
+A grammar limits what the model can write. It is checked while each token is chosen, so the result always has the right form. libcmol reads llama.cpp's GBNF notation:
+
+```
+root ::= "{\"mood\": \"" mood "\", \"gold\": " [0-9]{1,3} "}"
+mood ::= "happy" | "grumpy" | "unknown"      # comments are fine
+```
+
+| Notation | Means |
+|----------|-------|
+| `"text"` | exactly this |
+| `[a-z_]`, `[^"\n]`, `.` | one character of these, one except these, any |
+| `x y`, `x \| y`, `( )` | one after the other, either, grouping |
+| `x*`, `x+`, `x?`, `x{2}`, `x{2,}`, `x{0,5}` | repetition |
+| `name ::= ...` | a rule; the reply has to match `root` |
+
+Token references such as `<[1000]>` aren't supported. Write a special token as text in quotes: `"<think>"`.
+
+### For tool calls
+
+Small models sometimes invent tools or forget a bracket. Give the chat a grammar for one call, and this can't happen:
+
+```c fragment
+static const char calls[] =
+    "root ::= \"{\\\"name\\\": \" (light | time) \"}\"\n"
+    "light ::= \"\\\"set_light\\\", \\\"arguments\\\": {\\\"room\\\": \\\"\" room \"\\\", \\\"on\\\": \" bool \"}\"\n"
+    "time ::= \"\\\"get_time\\\", \\\"arguments\\\": {}\"\n"
+    "room ::= \"kitchen\" | \"office\"\n"
+    "bool ::= \"true\" | \"false\"\n";
+static char mem[8192], msg[100];              /* mem: as long as the chat */
+
+if (cmol_chat_call_grammar(&chat, calls, mem, sizeof mem, msg, sizeof msg) != CMOL_OK)
+    fprintf(stderr, "%s\n", msg);              /* "line 2: ::= expected" */
+```
+
+It only applies inside a call. Text, thoughts, and whether to call a tool at all remain the model's choice.
+
+In Python you needn't write the grammar; it can be made from the tool descriptions:
+
+```python fragment
+chat = model.chat(system, tools, call_grammar=cmol.call_grammar(tools))
+```
+
+### For a whole reply
+
+At level 3, or for a chat reply without thinking, set the grammar after `cmol_begin` or `cmol_chat_begin`:
+
+```c fragment
+static char mem[4096];
+const cmol_grammar_t *g = cmol_grammar_compile(rules, NULL, NULL, mem, sizeof mem, NULL, 0);
+cmol_chat_begin(&chat, &params);
+cmol_session_constrain(session, g, NULL);     /* again for each reply */
+```
+
+In Python: `chat.reply(grammar=cmol.Grammar(rules))`. `cmol_grammar_match` and `Grammar.match` test a grammar on a text, without a model.
+
+### What a grammar can't do
+
+- **Make the answer right.** It decides the form. With `"kitchen" | "office"` as the only rooms, "turn on the light in the bath" becomes one of the two. Offer a way out, such as `"unknown"`, and check in your program.
+- **Make a model choose well.** On our 90 test requests, with thinking off:
+
+  | Model | Right without | Right with | Acted unasked without | with |
+  |-------|---------------|------------|-----------------------|------|
+  | Granite 350M | 38 | 47 | 10 | 13 |
+  | Qwen3-0.6B | 62 | 62 | 5 | 5 |
+  | Qwen3-1.7B | 75 | 75 | 1 | 1 |
+
+  Calls that were broken before are now valid, including those that shouldn't have been made.
+- **Finish in time.** A reply cut short by `max_new_tokens` is incomplete. Limit repetitions (`{1,40}` rather than `*`) so that a model can't go on for ever.
+- **Say what is allowed.** The model doesn't see the grammar. Describe the form in the prompt too, or it is steered somewhere it didn't want to go.
+
+Choosing a token normally takes no longer than without a grammar. Very ambiguous grammars (more than 64 ways to go on) and very deep nesting (32 levels of rules) are cut off: then some fitting texts can't be written, but never a wrong one.
 
 ## Thinking
 
@@ -496,7 +571,7 @@ From another makefile, include `cmol.mk`, compile `$(CMOL_SRCS)` with `$(CMOL_CF
 | `CMOL_CLOCK=0` | `CMOL_NO_CLOCK` | random seeds; set `params.seed` yourself |
 | `CMOL_PLATFORM=none` | the last three | everything that needs an operating system |
 
-On 64-bit ARM, `cmol_step` needs about 11 KB of stack for its largest buffer. If that is too much, compile with `-DCMOL_NEON_CHUNK=2048`: under 3 KB, but slower with models whose rows are wider than that.
+On 64-bit ARM, `cmol_step` needs about 11 KB of stack for its largest buffer. With a grammar it is about 13 KB, on every CPU. If 11 KB is too much, compile with `-DCMOL_NEON_CHUNK=2048`: under 3 KB, but slower with models whose rows are wider than that.
 
 `cmol_load_buffer` loads a model from memory. See [examples/baremetal](../examples/baremetal).
 
@@ -510,5 +585,6 @@ On 64-bit ARM, `cmol_step` needs about 11 KB of stack for its largest buffer. If
 | `CMOL_ERR_CTX_FULL` | the messages don't fit. They stay queued: `cmol_chat_rewind` drops them, a larger `max_ctx` avoids it |
 | no text at all | the thoughts used up `max_new_tokens`: raise it, or limit thinking |
 | the reply stops early | `max_new_tokens`, or the context is full: `piece.token` is -1 with `CMOL_STEP_DONE`. A call cut short this way isn't returned |
+| a grammar returns NULL | pass `msg`: it names the line or rule |
 | the model ignores its tools | a thinking limit of about 60 rather than 0, `repeat_penalty = 1.0f`, better descriptions, a system message that says when to use them, fewer tools |
 | replies differ between builds or machines | expected, even with temperature 0. Rounding differs with the compiler and CPU, and can tip the choice between two likely tokens. The same build on the same machine repeats itself, given the same `seed` |
