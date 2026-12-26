@@ -58,6 +58,22 @@ extern const cmol_chat_format_t cmol_format_granite4; /* tools, no thinking */
 /* The format for a model, judged by its special tokens; NULL if unknown. */
 const cmol_chat_format_t *cmol_chat_detect(cmol_model_t *m);
 
+/*
+ * Change a format by field name, for languages that can't read this header:
+ * copy cmol_chat_format_sizeof() bytes from cmol_chat_detect (or start from
+ * zeros), set fields, pass the copy to cmol_chat_init.  Copy and texts must
+ * outlive the conversation; neither is copied again.
+ *
+ * _get: NULL if the field is unset or doesn't exist.
+ * _set: `text` NULL = the family has no such feature.  CMOL_ERR_ARGS if there
+ * is no such field, a marker is longer than 31 bytes, or call_slip doesn't end
+ * in {.  Never set fields of the built-in formats.
+ */
+size_t      cmol_chat_format_sizeof(void);
+const char *cmol_chat_format_get(const cmol_chat_format_t *f, const char *field);
+cmol_err_t  cmol_chat_format_set(cmol_chat_format_t *f, const char *field,
+                                 const char *text);
+
 /* =========================================================================
  * Writing prompts
  *

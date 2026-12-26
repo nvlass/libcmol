@@ -50,6 +50,10 @@ def _load_library():
         ("cmol_session_release", None, [ptr]),
         ("cmol_session_pos", i, [ptr]),
         ("cmol_chat_sizeof", C.c_size_t, []),
+        ("cmol_chat_detect", ptr, [ptr]),
+        ("cmol_chat_format_sizeof", C.c_size_t, []),
+        ("cmol_chat_format_get", s, [ptr, s]),
+        ("cmol_chat_format_set", i, [ptr, s, s]),
         ("cmol_chat_init", i, [ptr, ptr, ptr, ptr, s, C.c_size_t]),
         ("cmol_chat_system", i, [ptr, s, s]),
         ("cmol_chat_user", i, [ptr, s]),
@@ -83,6 +87,11 @@ class Model:
     def chat(self, system=None, tools=None, **options):
         return Chat(self, system, tools, **options)
 
+    def format_text(self, field):
+        """The model's own text for a field of cmol_chat_format_t; None if it has none."""
+        text = _lib.cmol_chat_format_get(_lib.cmol_chat_detect(self._ptr), field.encode())
+        return None if text is None else text.decode()
+
     def close(self):
         """Close the chats first."""
         if self._ptr:
@@ -93,16 +102,20 @@ class Model:
 class Chat:
     def __init__(self, model, system=None, tools=None, think_limit=-1, max_tokens=256,
                  temperature=0.8, top_p=0.95, top_k=40, seed=0, repeat_penalty=1.0,
-                 buffer_size=16384):
+                 buffer_size=16384, format=None):
+        """format: {field: text or None}, changes to the model's own chat format.
+        The fields are those of cmol_chat_format_t in cmol_chat.h."""
         self.model = model
         self.params = _Params(temperature, top_p, top_k, max_tokens, seed, repeat_penalty, 64)
         self.tokens = 0
+        self._format, self._format_texts = _custom_format(model, format) if format else (None, None)
         self._session = _lib.cmol_session_acquire(model._ptr)
         if not self._session:
             raise RuntimeError("all sessions are in use")
         self._buf = C.create_string_buffer(buffer_size)
         self._chat = C.create_string_buffer(_lib.cmol_chat_sizeof())
-        _check(_lib.cmol_chat_init(self._chat, model._ptr, self._session, None, self._buf, buffer_size))
+        _check(_lib.cmol_chat_init(self._chat, model._ptr, self._session, self._format,
+                                   self._buf, buffer_size))
         self.think_limit(think_limit)
         described = "\n".join(json.dumps(t, ensure_ascii=False) for t in tools or [])
         _check(_lib.cmol_chat_system(self._chat, (system or "").encode(), described.encode()))
@@ -163,6 +176,21 @@ class Chat:
         if self._session:
             _lib.cmol_session_release(self._session)
             self._session = None
+
+
+def _custom_format(model, changes):
+    """The format, and the texts it points to: both must live as long as the chat."""
+    size = _lib.cmol_chat_format_sizeof()
+    fmt = C.create_string_buffer(size)
+    detected = _lib.cmol_chat_detect(model._ptr)
+    if detected:
+        C.memmove(fmt, detected, size)
+    texts = []
+    for field, text in changes.items():
+        texts.append(None if text is None else C.create_string_buffer(text.encode()))
+        if _lib.cmol_chat_format_set(fmt, field.encode(), texts[-1]) < 0:
+            raise ValueError(f"chat format: no field {field!r}, or its text is not allowed")
+    return fmt, texts
 
 
 def _complete_utf8(data):

@@ -53,6 +53,7 @@ def main():
     ap.add_argument("model")
     ap.add_argument("--suite", default=str(ROOT / "eval" / "home.json"))
     ap.add_argument("--tools", help="take the system prompt and tools from this suite instead")
+    ap.add_argument("--format", help="JSON file with changes to the chat format, e.g. {\"tools_open\": \"...\"}")
     ap.add_argument("--think", type=int, nargs="+", default=[60], help="thinking limits to try; -1 = none")
     ap.add_argument("--max-tokens", type=int, default=400)
     ap.add_argument("-v", "--verbose", action="store_true", help="show every case, not only the wrong ones")
@@ -63,9 +64,10 @@ def main():
         other = json.loads(Path(a.tools).read_text(encoding="utf-8"))
         suite["system"], suite["tools"] = other["system"], other["tools"]
     reads = {t["schema"]["function"]["name"]: t["reads"] for t in suite["tools"]}
+    changes = json.loads(Path(a.format).read_text(encoding="utf-8")) if a.format else None
     model = cmol.Model(a.model)
     chat = model.chat(suite["system"], [t["schema"] for t in suite["tools"]],
-                      temperature=0.0, max_tokens=a.max_tokens)
+                      temperature=0.0, max_tokens=a.max_tokens, format=changes)
     start = chat.mark()
     summary = []
     for think in a.think:

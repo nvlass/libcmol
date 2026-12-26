@@ -7,6 +7,7 @@
 
 #include "../include/cmol_chat.h"
 
+#include <stddef.h>
 #include <string.h>
 
 #define CHATML_TURNS                 \
@@ -84,6 +85,49 @@ const cmol_chat_format_t *cmol_chat_detect(cmol_model_t *m) {
         is_one_token(m, q->think_open) && is_one_token(m, q->think_close))
         return q;
     return &cmol_format_plain;
+}
+
+#define FIELD(name, marker) { #name, offsetof(cmol_chat_format_t, name), marker }
+static const struct { const char *name; size_t at; int marker; } format_fields[] = {
+    FIELD(turn_open, 0),   FIELD(turn_text, 0),    FIELD(turn_close, 0),
+    FIELD(tools_open, 0),  FIELD(tools_close, 0),
+    FIELD(result_open, 0), FIELD(result_close, 0),
+    FIELD(call_open, 1),   FIELD(call_close, 1),
+    FIELD(call_slip, 1),   FIELD(call_bare, 1),
+    FIELD(think_open, 1),  FIELD(think_close, 1),
+    FIELD(think_skip, 0),  FIELD(think_stop, 0),
+};
+#undef FIELD
+
+static int find_field(const char *name) {
+    int i;
+    for (i = 0; name && i < (int)(sizeof format_fields / sizeof *format_fields); i++)
+        if (!strcmp(name, format_fields[i].name)) return i;
+    return -1;
+}
+
+size_t cmol_chat_format_sizeof(void) { return sizeof(cmol_chat_format_t); }
+
+const char *cmol_chat_format_get(const cmol_chat_format_t *f, const char *field) {
+    int         i = find_field(field);
+    const char *text;
+    if (!f || i < 0) return NULL;
+    memcpy(&text, (const char *)f + format_fields[i].at, sizeof text);
+    return text;
+}
+
+cmol_err_t cmol_chat_format_set(cmol_chat_format_t *f, const char *field,
+                                const char *text) {
+    int    i = find_field(field);
+    size_t n = text ? strlen(text) : 0;
+    if (!f || i < 0) return CMOL_ERR_ARGS;
+    if (format_fields[i].marker && n >= sizeof ((cmol_split_t *)0)->hold)
+        return CMOL_ERR_ARGS;
+    if (!strcmp(field, "call_slip") && n && text[n - 1] != '{') return CMOL_ERR_ARGS;
+    /* An empty tools_open is fine (no introduction); an empty marker isn't one. */
+    if (!n && (format_fields[i].marker || !strcmp(field, "think_stop"))) text = NULL;
+    memcpy((char *)f + format_fields[i].at, &text, sizeof text);
+    return CMOL_OK;
 }
 
 /* =========================================================================

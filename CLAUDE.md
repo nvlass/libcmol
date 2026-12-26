@@ -180,7 +180,7 @@ Generation: `cmol_generate()` is a loop over `cmol_begin()` + `cmol_step()`; sta
 ### Chat module (`cmol_chat.h`, `chat.c`)
 
 - Uses only the public API; `make test` compiles it alone. `CMOL_CHAT=0` / `CMOL_NO_CHAT` leaves it out
-- Formats are data (`cmol_chat_format_t`). Check a new one against the `tokenizer.chat_template` in the GGUF
+- Formats are data (`cmol_chat_format_t`); a new field also goes in `format_fields[]` (get/set by name for bindings). Check a new one against the `tokenizer.chat_template` in the GGUF
 - Models may spell markers with ordinary tokens (`<`, `tool`, `_call`, `>`): match text, not token ids
 - A tool call is collected at the end of the prompt buffer (`prompt.cap` shrinks) so results can be queued meanwhile
 - Models also forget markers: `<tool>` for `<tool_call>` (`call_slip`), a bare `{"name":`

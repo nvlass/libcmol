@@ -68,6 +68,44 @@ static void test_prompt(void) {
     CHECK(cmol_prompt_user(&p, NULL) == CMOL_ERR_ARGS, "NULL text");
 }
 
+static void test_format_fields(void) {
+    printf("\n[format fields by name]\n");
+    static const char *names[] = {
+        "turn_open", "turn_text", "turn_close", "tools_open", "tools_close",
+        "result_open", "result_close", "call_open", "call_close", "call_slip",
+        "call_bare", "think_open", "think_close", "think_skip", "think_stop" };
+    cmol_chat_format_t f, g;
+    char          buf[512];
+    cmol_prompt_t p;
+    int           i, ok = 1, n = (int)(sizeof names / sizeof *names);
+
+    memset(&f, 0, sizeof f);
+    for (i = 0; i < n; i++)
+        ok &= cmol_chat_format_set(&f, names[i],
+                                   cmol_chat_format_get(&cmol_format_qwen3, names[i])) == CMOL_OK;
+    CHECK(ok && !memcmp(&f, &cmol_format_qwen3, sizeof f), "every field can be read and set");
+    CHECK(cmol_chat_format_sizeof() == (size_t)n * sizeof(char *), "no field left out");
+
+    cmol_chat_format_set(&f, "tools_open", "Tools:\n");
+    cmol_chat_format_set(&f, "tools_close", "");
+    cmol_prompt_init(&p, &f, buf, sizeof buf);
+    cmol_prompt_system(&p, "Hi.", "{}");
+    CHECK(!strcmp(buf, IM("system", "Hi.\n\nTools:\n{}")), "own wording around the tools");
+
+    g = f;
+    CHECK(cmol_chat_format_set(&f, "tool_open", "x") == CMOL_ERR_ARGS &&
+          cmol_chat_format_set(&f, NULL, "x") == CMOL_ERR_ARGS &&
+          cmol_chat_format_set(NULL, "turn_open", "x") == CMOL_ERR_ARGS &&
+          cmol_chat_format_set(&f, "call_open", "12345678901234567890123456789012") == CMOL_ERR_ARGS &&
+          cmol_chat_format_set(&f, "call_slip", "<tool>") == CMOL_ERR_ARGS &&
+          !memcmp(&f, &g, sizeof f), "bad field or marker: refused, nothing changed");
+    CHECK(!cmol_chat_format_get(&f, "tool_open") && !cmol_chat_format_get(NULL, "turn_open"),
+          "reading a missing field");
+    CHECK(cmol_chat_format_set(&f, "call_open", "1234567890123456789012345678901") == CMOL_OK &&
+          cmol_chat_format_set(&f, "call_close", "") == CMOL_OK && !f.call_close,
+          "31 bytes fit; an empty marker is no marker");
+}
+
 static void test_prompt_untrusted(void) {
     printf("\n[untrusted text]\n");
     char          buf[512];
@@ -435,6 +473,7 @@ static void live_tools(cmol_model_t *m, cmol_session_t *s) {
 int main(void) {
     printf("=== test_chat ===\n");
     test_prompt();
+    test_format_fields();
     test_prompt_untrusted();
     test_prompt_trunc();
     test_split();
