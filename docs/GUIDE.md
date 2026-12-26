@@ -411,6 +411,8 @@ From another makefile, include `cmol.mk`, compile `$(CMOL_SRCS)` with `$(CMOL_CF
 | `CMOL_CLOCK=0` | `CMOL_NO_CLOCK` | random seeds; set `params.seed` yourself |
 | `CMOL_PLATFORM=none` | the last three | everything that needs an operating system |
 
+On 64-bit ARM, `cmol_step` needs about 11 KB of stack for its largest buffer. If that is too much, compile with `-DCMOL_NEON_CHUNK=2048`: under 3 KB, but slower with models whose rows are wider than that.
+
 `cmol_load_buffer` loads a model from memory. See [examples/baremetal](../examples/baremetal).
 
 ## When something goes wrong

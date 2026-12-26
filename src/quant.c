@@ -133,6 +133,18 @@ static inline void q4k_get_scale_min(int j, const uint8_t *s,
     }
 }
 
+/* The same for a whole block, four values at a time: 8 scales, then 8 mins.
+ * Assumes little-endian, like the rest of the GGUF code. */
+static inline void q4k_get_scales_mins(const uint8_t *s, uint8_t out[16]) {
+    uint32_t in[3], w[4];
+    memcpy(in, s, sizeof in);
+    w[0] = in[0] & 0x3F3F3F3Fu;
+    w[1] = (in[2] & 0x0F0F0F0Fu)        | ((in[0] >> 2) & 0x30303030u);
+    w[2] = in[1] & 0x3F3F3F3Fu;
+    w[3] = ((in[2] >> 4) & 0x0F0F0F0Fu) | ((in[1] >> 2) & 0x30303030u);
+    memcpy(out, w, sizeof w);
+}
+
 /* =========================================================================
  * Per-block dequantisation helpers
  *
@@ -901,7 +913,17 @@ static void matmul_neon_f32(float *out, const void *a, const float *b,
  * a per-function target attribute; everything else is shared baseline NEON.
  * ====================================================================== */
 
-#define NEON_CHUNK 2048 /* activation values per pass; multiple of 256 */
+/* Activation values per pass; multiple of 256.  Rows longer than this are read
+ * in several passes with gaps, which is slow (~20% on Qwen3-1.7B).  The buffer
+ * takes 1.25 bytes of stack per value. */
+#if defined(CMOL_NEON_CHUNK)
+#  define NEON_CHUNK CMOL_NEON_CHUNK
+#elif defined(__aarch64__)
+#  define NEON_CHUNK 8192
+#else
+#  define NEON_CHUNK 2048
+#endif
+typedef char chk_neon_chunk[(NEON_CHUNK > 0 && NEON_CHUNK % 256 == 0) ? 1 : -1];
 
 typedef struct {
     float   d[NEON_CHUNK / 32];     /* scale per 32 (Q5_0/Q8_0) or 256 values */
@@ -916,6 +938,23 @@ static inline int32_t neon_hsum_s32(int32x4_t v) {
     int32x2_t s = vadd_s32(vget_low_s32(v), vget_high_s32(v));
     return vget_lane_s32(vpadd_s32(s, s), 0);
 #endif
+}
+
+/* Sums of 16 values -> sums of 32. */
+static inline int16x8_t neon_pair_sums(const int16_t *sums) {
+    return vcombine_s16(vpadd_s16(vld1_s16(sums),     vld1_s16(sums + 4)),
+                        vpadd_s16(vld1_s16(sums + 8), vld1_s16(sums + 12)));
+}
+
+/* Sum of a[i] * sums[i] over 16 values. */
+static inline int32_t neon_dot_s8_s16(int8x16_t a, const int16_t *sums) {
+    int16x8_t lo = vmovl_s8(vget_low_s8(a)), hi = vmovl_s8(vget_high_s8(a));
+    int16x8_t s0 = vld1q_s16(sums), s1 = vld1q_s16(sums + 8);
+    int32x4_t t  = vmull_s16(vget_low_s16(lo), vget_low_s16(s0));
+    t = vmlal_s16(t, vget_high_s16(lo), vget_high_s16(s0));
+    t = vmlal_s16(t, vget_low_s16(hi),  vget_low_s16(s1));
+    t = vmlal_s16(t, vget_high_s16(hi), vget_high_s16(s1));
+    return neon_hsum_s32(t);
 }
 
 static inline float neon_hsum_f32(float32x4_t v) {
@@ -1028,16 +1067,19 @@ TARGET static float neon_row_q4_k_##SUFFIX(const q4_k_block_t *w,              \
     float acc = 0.0f;                                                          \
     int i, p;                                                                  \
     for (i = 0; i < nb; i++) {                                                 \
-        const int8_t  *x    = act->q + i * 256;                                \
-        const int16_t *sums = act->sums + i * 16;                              \
-        int32_t dot = 0, mins = 0;                                             \
-        for (p = 0; p < 4; p++, x += 64, sums += 4) {                          \
+        const int8_t *x   = act->q + i * 256;                                  \
+        int32x4_t     dot = vdupq_n_s32(0), min;                               \
+        uint8_t       sm[16];                                                  \
+        int16x8_t     mn, run;                                                 \
+        q4k_get_scales_mins(w[i].scales, sm);                                  \
+        mn  = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(sm + 8)));                \
+        run = neon_pair_sums(act->sums + i * 16);                              \
+        min = vmull_s16(vget_low_s16(mn), vget_low_s16(run));                  \
+        min = vmlal_s16(min, vget_high_s16(mn), vget_high_s16(run));           \
+        for (p = 0; p < 4; p++, x += 64) {                                     \
             uint8x16_t q0 = vld1q_u8(w[i].qs + p * 32);                        \
             uint8x16_t q1 = vld1q_u8(w[i].qs + p * 32 + 16);                   \
             int32x4_t  lo = vdupq_n_s32(0), hi = lo;                           \
-            uint8_t    sc0, mn0, sc1, mn1;                                     \
-            q4k_get_scale_min(2 * p,     w[i].scales, &sc0, &mn0);             \
-            q4k_get_scale_min(2 * p + 1, w[i].scales, &sc1, &mn1);             \
             lo = DOT(lo, vreinterpretq_s8_u8(vandq_u8(q0, m4)), vld1q_s8(x));  \
             lo = DOT(lo, vreinterpretq_s8_u8(vandq_u8(q1, m4)),                \
                      vld1q_s8(x + 16));                                        \
@@ -1045,11 +1087,11 @@ TARGET static float neon_row_q4_k_##SUFFIX(const q4_k_block_t *w,              \
                      vld1q_s8(x + 32));                                        \
             hi = DOT(hi, vreinterpretq_s8_u8(vshrq_n_u8(q1, 4)),               \
                      vld1q_s8(x + 48));                                        \
-            dot  += neon_hsum_s32(lo) * sc0 + neon_hsum_s32(hi) * sc1;         \
-            mins += (sums[0] + sums[1]) * mn0 + (sums[2] + sums[3]) * mn1;     \
+            dot = vmlaq_n_s32(dot, lo, sm[2 * p]);                             \
+            dot = vmlaq_n_s32(dot, hi, sm[2 * p + 1]);                         \
         }                                                                      \
-        acc += act->d[i] * (neon_f16(w[i].d) * (float)dot                      \
-                            - neon_f16(w[i].dmin) * (float)mins);              \
+        acc += act->d[i] * (neon_f16(w[i].d) * (float)neon_hsum_s32(dot)       \
+                            - neon_f16(w[i].dmin) * (float)neon_hsum_s32(min));\
     }                                                                          \
     return acc;                                                                \
 }                                                                              \
@@ -1057,17 +1099,16 @@ TARGET static float neon_row_q4_k_##SUFFIX(const q4_k_block_t *w,              \
 TARGET static float neon_row_q6_k_##SUFFIX(const q6_k_block_t *w,              \
                                            const neon_act_t *act, int nb) {    \
     const uint8x16_t m4 = vdupq_n_u8(0x0F), m2 = vdupq_n_u8(0x30);             \
+    const int32x4_t  z  = vdupq_n_s32(0);                                      \
     float acc = 0.0f;                                                          \
     int i, h, j;                                                               \
     for (i = 0; i < nb; i++) {                                                 \
-        const int8_t  *x    = act->q + i * 256;                                \
-        const int16_t *sums = act->sums + i * 16;                              \
-        const int8_t  *sc   = w[i].scales;                                     \
-        int32_t dot = 0;                                                       \
+        const int8_t *x   = act->q + i * 256;                                  \
+        const int8_t *sc  = w[i].scales;                                       \
+        int32x4_t     dot = z;                                                 \
         /* Each half: 64 ql + 32 qh bytes -> 128 values (see dequant). */      \
         for (h = 0; h < 2; h++) {                                              \
-            for (j = 0; j < 2; j++, x += 16, sums++, sc++) {                   \
-                const int32x4_t z = vdupq_n_s32(0);                            \
+            for (j = 0; j < 2; j++, x += 16, sc++) {                           \
                 uint8x16_t qh = vld1q_u8(w[i].qh + h * 32 + j * 16);           \
                 uint8x16_t l0 = vld1q_u8(w[i].ql + h * 64 + j * 16);           \
                 uint8x16_t l1 = vld1q_u8(w[i].ql + h * 64 + j * 16 + 32);      \
@@ -1078,19 +1119,22 @@ TARGET static float neon_row_q6_k_##SUFFIX(const q6_k_block_t *w,              \
                 uint8x16_t v2 = vorrq_u8(vshrq_n_u8(l0, 4), vandq_u8(qh, m2)); \
                 uint8x16_t v3 = vorrq_u8(vshrq_n_u8(l1, 4),                    \
                                          vandq_u8(vshrq_n_u8(qh, 2), m2));     \
-                /* Values are stored +32; remove the bias via the sums. */     \
-                dot += sc[0] * (neon_hsum_s32(DOT(z, vreinterpretq_s8_u8(v0),  \
-                                       vld1q_s8(x)))      - 32 * sums[0]);     \
-                dot += sc[2] * (neon_hsum_s32(DOT(z, vreinterpretq_s8_u8(v1),  \
-                                       vld1q_s8(x + 32))) - 32 * sums[2]);     \
-                dot += sc[4] * (neon_hsum_s32(DOT(z, vreinterpretq_s8_u8(v2),  \
-                                       vld1q_s8(x + 64))) - 32 * sums[4]);     \
-                dot += sc[6] * (neon_hsum_s32(DOT(z, vreinterpretq_s8_u8(v3),  \
-                                       vld1q_s8(x + 96))) - 32 * sums[6]);     \
+                dot = vmlaq_n_s32(dot, DOT(z, vreinterpretq_s8_u8(v0),         \
+                                           vld1q_s8(x)),      sc[0]);          \
+                dot = vmlaq_n_s32(dot, DOT(z, vreinterpretq_s8_u8(v1),         \
+                                           vld1q_s8(x + 32)), sc[2]);          \
+                dot = vmlaq_n_s32(dot, DOT(z, vreinterpretq_s8_u8(v2),         \
+                                           vld1q_s8(x + 64)), sc[4]);          \
+                dot = vmlaq_n_s32(dot, DOT(z, vreinterpretq_s8_u8(v3),         \
+                                           vld1q_s8(x + 96)), sc[6]);          \
             }                                                                  \
-            x += 96; sums += 6; sc += 6;                                       \
+            x += 96; sc += 6;                                                  \
         }                                                                      \
-        acc += act->d[i] * neon_f16(w[i].d) * (float)dot;                      \
+        /* Values are stored +32; remove the bias via the sums. */             \
+        acc += act->d[i] * neon_f16(w[i].d)                                    \
+             * (float)(neon_hsum_s32(dot)                                      \
+                       - 32 * neon_dot_s8_s16(vld1q_s8(w[i].scales),           \
+                                              act->sums + i * 16));            \
     }                                                                          \
     return acc;                                                                \
 }                                                                              \
