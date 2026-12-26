@@ -68,6 +68,12 @@ static const uint8_t GV_WIDTH[] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
 #define SUFFIX_ROPE_DIM     "rope.dimension_count"
 #define SUFFIX_ROPE_SCALING "rope.scaling.type"   /* YARN etc. — Phase 5 */
 
+#define SUFFIX_EMBD_SCALE   "embedding_scale"
+#define SUFFIX_RESID_SCALE  "residual_scale"
+#define SUFFIX_ATTN_SCALE   "attention.scale"
+#define SUFFIX_LOGIT_SCALE  "logit_scale"
+#define SUFFIX_USE_ROPE     "rope.scaling.finetuned" /* Granite only: 0 = no RoPE */
+
 /* Non-prefixed keys */
 #define K_ARCH        "general.architecture"
 #define K_TOK_TOKENS  "tokenizer.ggml.tokens"
@@ -182,6 +188,20 @@ static void skip_value(gcur_t *c, gv_type_t t) {
     if (c->err) return;
     for (uint64_t i = 0; i < n && !c->err; i++)
         skip_scalar(c, et);
+}
+
+/* A setting stored once per layer: its value if all layers agree, else -1. */
+static int read_uniform(gcur_t *c) {
+    gv_type_t et = (gv_type_t)gcur_u32(c);
+    uint64_t  n  = gcur_u64(c), i;
+    int       first = 0, same = et == GV_INT32 || et == GV_UINT32;
+    for (i = 0; i < n && !c->err; i++) {
+        if (!same) { skip_scalar(c, et); continue; }
+        int v = gcur_i32(c);
+        if (i == 0) first = v;
+        else if (v != first) same = 0;
+    }
+    return same && first >= 0 ? first : -1;
 }
 
 /* =========================================================================
@@ -350,6 +370,8 @@ static cmol_err_t read_kv(gcur_t *c, cmol_arena_t *a, char *arch,
         uint8_t v = gcur_u8(c);
         if (c->err) return CMOL_ERR_INVALID;
         if (!strcmp(key, K_TOK_ADD_BOS)) tok->add_bos = v ? 1 : 0;
+        else if (!v && !strcmp(arch, "granite") && kmatch(key, arch, SUFFIX_USE_ROPE))
+            hp->no_rope_layer_interval = 1;
         return CMOL_OK;
     }
 
@@ -359,10 +381,19 @@ static cmol_err_t read_kv(gcur_t *c, cmol_arena_t *a, char *arch,
         if (c->err) return CMOL_ERR_INVALID;
         if      (kmatch(key, arch, SUFFIX_ROPE_BASE)) hp->rope_freq_base = v;
         else if (kmatch(key, arch, SUFFIX_RMS_EPS))   hp->rms_norm_eps   = v;
+        else if (kmatch(key, arch, SUFFIX_EMBD_SCALE))  hp->embd_scale     = v;
+        else if (kmatch(key, arch, SUFFIX_RESID_SCALE)) hp->residual_scale = v;
+        else if (kmatch(key, arch, SUFFIX_ATTN_SCALE))  hp->attn_scale     = v;
+        else if (kmatch(key, arch, SUFFIX_LOGIT_SCALE)) hp->logit_scale    = v;
         return CMOL_OK;
     }
 
     /* ---- Arrays ------------------------------------------------------ */
+    if (vtype == GV_ARRAY && kmatch(key, arch, SUFFIX_KV_HEADS)) {
+        hp->n_kv_heads = read_uniform(c);
+        return c->err ? CMOL_ERR_INVALID : CMOL_OK;
+    }
+
     if (vtype == GV_ARRAY) {
         gv_type_t et    = (gv_type_t)gcur_u32(c);
         uint64_t  count = gcur_u64(c);
@@ -419,7 +450,7 @@ static cmol_err_t read_kv(gcur_t *c, cmol_arena_t *a, char *arch,
 
 static int arch_supported(const char *arch) {
     return !strcmp(arch, "llama") || !strcmp(arch, "smollm3")
-        || !strcmp(arch, "qwen3");
+        || !strcmp(arch, "qwen3") || !strcmp(arch, "granite");
 }
 
 /* Settings implied by the architecture but absent from the file.
@@ -473,6 +504,7 @@ cmol_err_t cmol_gguf_check_supported(const cmol_hparams_t *hp,
                                      const cmol_tensor_t  *tensors, int n) {
     int i;
     if (!arch_supported(hp->arch))                        return CMOL_ERR_UNSUPPORTED;
+    if (hp->n_kv_heads < 0)                               return CMOL_ERR_UNSUPPORTED;
     if (hp->yarn_factor_x100 != 0)                        return CMOL_ERR_UNSUPPORTED;
     if (hp->rope_dim != 0 && hp->rope_dim != hp->d_head)  return CMOL_ERR_UNSUPPORTED;
     for (i = 0; i < n; i++) {
@@ -682,6 +714,8 @@ cmol_err_t cmol_gguf_peek(const cmol_mmap_t *mmap,
             float v = gcur_f32(&c);
             if      (kmatch(key, arch, SUFFIX_ROPE_BASE))  hp.rope_freq_base = v;
             else if (kmatch(key, arch, SUFFIX_RMS_EPS))    hp.rms_norm_eps   = v;
+        } else if (have_key && vtype == GV_ARRAY && kmatch(key, arch, SUFFIX_KV_HEADS)) {
+            hp.n_kv_heads = read_uniform(&c);
         } else if (have_key && vtype == GV_ARRAY &&
                    (!strcmp(key, K_TOK_TOKENS) || !strcmp(key, K_TOK_MERGES))) {
             size_t    start = c.pos;
@@ -699,7 +733,7 @@ cmol_err_t cmol_gguf_peek(const cmol_mmap_t *mmap,
         }
     }
 
-    if (!c.err && !arch_supported(hp.arch)) {
+    if (!c.err && (!arch_supported(hp.arch) || hp.n_kv_heads < 0)) {
         err = CMOL_ERR_UNSUPPORTED;
     } else if (!c.err) {
         arch_defaults(&hp);

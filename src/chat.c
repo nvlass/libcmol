@@ -7,6 +7,7 @@
 
 #include "../include/cmol_chat.h"
 
+#include <stddef.h>
 #include <string.h>
 
 #define CHATML_TURNS                 \
@@ -33,10 +34,35 @@ const cmol_chat_format_t cmol_format_qwen3 = {
     .result_close = "\n</tool_response>",
     .call_open    = "<tool_call>",
     .call_close   = "</tool_call>",
+    .call_slip    = "<tool>\n{",
+    .call_bare    = "{\"name\":",
     .think_open   = "<think>",
     .think_close  = "</think>",
     .think_skip   = "<think>\n\n</think>\n\n",
     .think_stop   = "\n</think>\n\n",
+};
+
+/* From the chat template in Granite 4.0's GGUF files. */
+const cmol_chat_format_t cmol_format_granite4 = {
+    .turn_open    = "<|start_of_role|>",
+    .turn_text    = "<|end_of_role|>",
+    .turn_close   = "<|end_of_text|>\n",
+    .tools_open   = "You are a helpful assistant with access to the following tools. "
+                    "You may call one or more tools to assist with the user query.\n\n"
+                    "You are provided with function signatures within <tools></tools> XML tags:\n"
+                    "<tools>\n",
+    .tools_close  = "\n</tools>\n\n"
+                    "For each tool call, return a json object with function name and "
+                    "arguments within <tool_call></tool_call> XML tags:\n"
+                    "<tool_call>\n"
+                    "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
+                    "</tool_call>. If a tool does not exist in the provided list of tools, notify "
+                    "the user that you do not have the ability to fulfill the request.",
+    .result_open  = "\n<tool_response>\n",
+    .result_close = "\n</tool_response>",
+    .call_open    = "<tool_call>",
+    .call_close   = "</tool_call>",
+    .call_bare    = "{\"name\":",
 };
 
 static int is_one_token(cmol_model_t *m, const char *s) {
@@ -50,12 +76,58 @@ static int is_one_token(cmol_model_t *m, const char *s) {
 
 const cmol_chat_format_t *cmol_chat_detect(cmol_model_t *m) {
     const cmol_chat_format_t *q = &cmol_format_qwen3;
+    if (m && is_one_token(m, "<|start_of_role|>") && is_one_token(m, "<|end_of_role|>") &&
+        is_one_token(m, q->call_open) && is_one_token(m, q->call_close))
+        return &cmol_format_granite4;
     if (!m || !is_one_token(m, "<|im_start|>") || !is_one_token(m, "<|im_end|>"))
         return NULL;
     if (is_one_token(m, q->call_open)  && is_one_token(m, q->call_close) &&
         is_one_token(m, q->think_open) && is_one_token(m, q->think_close))
         return q;
     return &cmol_format_plain;
+}
+
+#define FIELD(name, marker) { #name, offsetof(cmol_chat_format_t, name), marker }
+static const struct { const char *name; size_t at; int marker; } format_fields[] = {
+    FIELD(turn_open, 0),   FIELD(turn_text, 0),    FIELD(turn_close, 0),
+    FIELD(tools_open, 0),  FIELD(tools_close, 0),
+    FIELD(result_open, 0), FIELD(result_close, 0),
+    FIELD(call_open, 1),   FIELD(call_close, 1),
+    FIELD(call_slip, 1),   FIELD(call_bare, 1),
+    FIELD(think_open, 1),  FIELD(think_close, 1),
+    FIELD(think_skip, 0),  FIELD(think_stop, 0),
+};
+#undef FIELD
+
+static int find_field(const char *name) {
+    int i;
+    for (i = 0; name && i < (int)(sizeof format_fields / sizeof *format_fields); i++)
+        if (!strcmp(name, format_fields[i].name)) return i;
+    return -1;
+}
+
+size_t cmol_chat_format_sizeof(void) { return sizeof(cmol_chat_format_t); }
+
+const char *cmol_chat_format_get(const cmol_chat_format_t *f, const char *field) {
+    int         i = find_field(field);
+    const char *text;
+    if (!f || i < 0) return NULL;
+    memcpy(&text, (const char *)f + format_fields[i].at, sizeof text);
+    return text;
+}
+
+cmol_err_t cmol_chat_format_set(cmol_chat_format_t *f, const char *field,
+                                const char *text) {
+    int    i = find_field(field);
+    size_t n = text ? strlen(text) : 0;
+    if (!f || i < 0) return CMOL_ERR_ARGS;
+    if (format_fields[i].marker && n >= sizeof ((cmol_split_t *)0)->hold)
+        return CMOL_ERR_ARGS;
+    if (!strcmp(field, "call_slip") && n && text[n - 1] != '{') return CMOL_ERR_ARGS;
+    /* An empty tools_open is fine (no introduction); an empty marker isn't one. */
+    if (!n && (format_fields[i].marker || !strcmp(field, "think_stop"))) text = NULL;
+    memcpy((char *)f + format_fields[i].at, &text, sizeof text);
+    return CMOL_OK;
 }
 
 /* =========================================================================
@@ -180,8 +252,8 @@ cmol_err_t cmol_prompt_tool_result(cmol_prompt_t *p, const char *text) {
     if (!text) return CMOL_ERR_ARGS;
     if (!p->fmt->result_open) return CMOL_ERR_UNSUPPORTED;
     /* Consecutive results share one turn, which stays open for the next. */
-    if (p->turn == TURN_RESULTS) put(p, "\n");
-    else                         open_turn(p, "user");
+    if (p->turn != TURN_RESULTS)          open_turn(p, "user");
+    else if (*p->fmt->result_open != '\n') put(p, "\n");
     put(p, p->fmt->result_open);
     put_untrusted(p, text);
     put(p, p->fmt->result_close);
@@ -204,6 +276,7 @@ cmol_err_t cmol_prompt_reply(cmol_prompt_t *p, int think) {
 void cmol_split_init(cmol_split_t *sp, const cmol_chat_format_t *fmt) {
     sp->fmt    = fmt;
     sp->kind   = CMOL_PIECE_TEXT;
+    sp->bare_calls = 0;
     sp->next   = 0;
     sp->trim   = 1;
     sp->exact  = 0;
@@ -219,11 +292,14 @@ static int match_marker(const cmol_split_t *sp, const char *s, size_t n, int any
     const struct { const char *marker; int next, here; } all[] = {
         { f->think_open,  CMOL_PIECE_THINK, sp->kind == CMOL_PIECE_TEXT },
         { f->call_open,   CMOL_PIECE_CALL,  sp->kind == CMOL_PIECE_TEXT },
+        { any ? NULL : f->call_slip, CMOL_PIECE_CALL, sp->kind == CMOL_PIECE_TEXT },
+        { any ? NULL : f->call_bare, CMOL_PIECE_CALL,
+          sp->kind == CMOL_PIECE_TEXT && sp->trim && sp->bare_calls },
         { f->think_close, CMOL_PIECE_TEXT,  sp->kind != CMOL_PIECE_CALL },
         { f->call_close,  CMOL_PIECE_TEXT,  sp->kind != CMOL_PIECE_THINK },
     };
     int i, maybe = 0;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < 6; i++) {
         if (!all[i].marker || !(any || all[i].here)) continue;
         if (strncmp(s, all[i].marker, n) != 0) continue;
         if (all[i].marker[n] == '\0') return all[i].next;
@@ -279,7 +355,19 @@ int cmol_split_next(cmol_split_t *sp, const char **text) {
         sp->hold[sp->n_hold++] = *sp->in++;
         while (sp->n_hold) {
             int k = match_marker(sp, sp->hold, (size_t)sp->n_hold, 0);
-            if (k > 0) { sp->next = k; sp->n_hold = 0; }
+            if (k > 0) {
+                const cmol_chat_format_t *f = sp->fmt;
+                size_t m = (size_t)sp->n_hold;
+                sp->next   = k;
+                sp->n_hold = 0;
+                /* These two markers contain the start of the call: keep it. */
+                if (f->call_bare && !strncmp(sp->hold, f->call_bare, m))
+                    sp->n_hold = (int)m;
+                else if (f->call_slip && !strncmp(sp->hold, f->call_slip, m)) {
+                    sp->hold[0] = '{';
+                    sp->n_hold  = 1;
+                }
+            }
             if (k < 0 && sp->n_hold < (int)sizeof sp->hold) break;
             if (k > 0) break;
             sp->out[n++] = sp->hold[0];
@@ -312,8 +400,15 @@ cmol_err_t cmol_chat_init(cmol_chat_t *c, cmol_model_t *m, cmol_session_t *s,
     return CMOL_OK;
 }
 
+static void start_split(cmol_chat_t *c) {
+    cmol_split_init(&c->split, c->prompt.fmt);
+    c->split.bare_calls = c->has_tools;
+}
+
 cmol_err_t cmol_chat_system(cmol_chat_t *c, const char *text, const char *tools) {
-    return cmol_prompt_system(&c->prompt, text, tools);
+    cmol_err_t err = cmol_prompt_system(&c->prompt, text, tools);
+    if (err == CMOL_OK && tools && *tools) c->has_tools = 1;
+    return err;
 }
 
 cmol_err_t cmol_chat_user(cmol_chat_t *c, const char *text) {
@@ -343,14 +438,41 @@ static cmol_err_t collect_call(cmol_chat_t *c, const char *text) {
     return CMOL_OK;
 }
 
-static const char *finish_call(cmol_chat_t *c) {
+static char *finish_call(cmol_chat_t *c) {
     char  *call = c->prompt.buf + c->prompt.cap;
     size_t n    = c->call_len;
     c->call_done = 1;
-    if (n == 0) return "";
+    if (n == 0) return c->prompt.buf + c->prompt.len; /* "" */
     while (n > 0 && call[n - 1] == '\n') n--;
     call[n] = '\0';
     return call;
+}
+
+/* Length of the JSON object s starts with; 0 if it is incomplete. */
+static size_t object_len(const char *s) {
+    size_t i;
+    int    depth = 0, quoted = 0;
+    for (i = 0; s[i]; i++) {
+        if (quoted) {
+            if (s[i] == '\\' && s[i + 1]) i++;
+            else if (s[i] == '"')         quoted = 0;
+        } else if (s[i] == '"') quoted = 1;
+        else if (s[i] == '{')   depth++;
+        else if (s[i] == '}' && --depth == 0) return i + 1;
+    }
+    return 0;
+}
+
+/* The reply ended inside a call. */
+static int finish_open_call(cmol_chat_t *c, const char **text) {
+    char  *call = finish_call(c);
+    size_t n;
+    *text = call;
+    if (*call != '{') return *call ? CMOL_PIECE_TEXT : CMOL_PIECE_NONE;
+    n = object_len(call);
+    if (n) call[n] = '\0';
+    else if (c->end_token < 0) { *text = ""; return CMOL_PIECE_NONE; }
+    return CMOL_PIECE_CALL;
 }
 
 static void drop_call(cmol_chat_t *c) {
@@ -382,7 +504,7 @@ cmol_err_t cmol_chat_begin(cmol_chat_t *c, const cmol_gen_params_t *params) {
     }
 
     cmol_prompt_clear(&c->prompt);
-    cmol_split_init(&c->split, c->prompt.fmt);
+    start_split(c);
     c->n_left    = c->params.max_new_tokens;
     c->n_think   = 0;
     c->ended     = 0;
@@ -397,7 +519,7 @@ static cmol_err_t stop_thinking(cmol_chat_t *c) {
     err = cmol_begin(c->session, c->prompt.fmt->think_stop, &c->params);
     /* No room for the marker: the context ends in a moment. */
     if (err == CMOL_ERR_CTX_FULL) return CMOL_OK;
-    if (err == CMOL_OK) cmol_split_init(&c->split, c->prompt.fmt);
+    if (err == CMOL_OK) start_split(c);
     return err;
 }
 
@@ -430,6 +552,10 @@ int cmol_chat_step(cmol_chat_t *c, cmol_chat_piece_t *piece) {
         }
     }
     if (!kind && c->ended) {
+        if (c->call_len && !c->call_done) {
+            piece->kind = finish_open_call(c, &piece->text);
+            if (piece->kind) return CMOL_STEP_TOKEN;
+        }
         piece->token = c->end_token;
         return CMOL_STEP_DONE;
     }
@@ -440,7 +566,7 @@ int cmol_chat_step(cmol_chat_t *c, cmol_chat_piece_t *piece) {
         kind        = CMOL_PIECE_NONE;
         if (err != CMOL_OK) {
             drop_call(c);
-            cmol_split_init(&c->split, c->prompt.fmt);
+            start_split(c);
             c->ended = 1;
         }
     } else if (kind == CMOL_PIECE_CALL_END) {
@@ -458,7 +584,7 @@ cmol_err_t cmol_chat_rewind(cmol_chat_t *c, int pos) {
     drop_call(c);
     cmol_prompt_clear(&c->prompt);
     c->prompt.turn = TURN_NONE;
-    cmol_split_init(&c->split, c->prompt.fmt);
+    start_split(c);
     c->ended = 0;
     return CMOL_OK;
 }

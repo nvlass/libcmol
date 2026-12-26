@@ -199,6 +199,8 @@ static float *model_run(const cmol_model_t  *model,
     int kv    = hp->n_kv_heads * hp->d_head;
     int ctx   = kvcache->max_tokens;
     int d_ffn = hp->d_ffn;
+    int i;
+    float residual = hp->residual_scale != 0.0f ? hp->residual_scale : 1.0f;
 
     /* Scratch layout (see file-top comment for the full table) */
     float *scratch   = session->scratch;
@@ -221,6 +223,8 @@ static float *model_run(const cmol_model_t  *model,
         size_t row = cmol__row_bytes(d, embd->dtype);
         cmol_dequant_row((const uint8_t *)embd->data + (size_t)token * row,
                          x, d, embd->dtype);
+        if (hp->embd_scale != 0.0f)
+            for (i = 0; i < d; i++) x[i] *= hp->embd_scale;
     }
 
     /* ── 2. Transformer layers ──────────────────────────────────────── */
@@ -239,7 +243,7 @@ static float *model_run(const cmol_model_t  *model,
                           kvcache, tensors, n_tens);
 
         /* Residual */
-        { int i; for (i = 0; i < d; i++) x[i] += attn_out[i]; }
+        for (i = 0; i < d; i++) x[i] += residual * attn_out[i];
 
         /* ---- 2b. FFN sub-layer (SwiGLU) ----------------------------- */
         cmol_tensor_t *ffn_norm =
@@ -266,7 +270,7 @@ static float *model_run(const cmol_model_t  *model,
                    d, d_ffn, 1, ffn_down_w->dtype);
 
         /* Residual */
-        { int i; for (i = 0; i < d; i++) x[i] += attn_out[i]; }
+        for (i = 0; i < d; i++) x[i] += residual * attn_out[i];
     }
 
     if (!want_logits) return logits;
@@ -283,6 +287,8 @@ static float *model_run(const cmol_model_t  *model,
 
     kn->matmul(logits, lm_head->data, xnorm,
                hp->vocab_size, d, 1, lm_head->dtype);
+    if (hp->logit_scale != 0.0f)
+        for (i = 0; i < hp->vocab_size; i++) logits[i] /= hp->logit_scale;
 
     return logits;
 }

@@ -10,6 +10,7 @@ How to hold a conversation with a small model, give it tools, and control how it
 - [Rewinding: one character, many visitors](#rewinding-one-character-many-visitors)
 - [Level 2: only the parts you want](#level-2-only-the-parts-you-want)
 - [Level 3: tokens in, tokens out](#level-3-tokens-in-tokens-out)
+- [Changing the prompt wording](#changing-the-prompt-wording)
 - [Python and other languages](#python-and-other-languages)
 - [Embedding](#embedding)
 - [When something goes wrong](#when-something-goes-wrong)
@@ -20,6 +21,7 @@ How to hold a conversation with a small model, give it tools, and control how it
 make release shared
 make fetch-smol2-135m    # ~90 MB, chat only
 make fetch-qwen3-0.6b    # ~480 MB, tools and thinking
+make fetch-qwen3-1.7b    # ~1.3 GB, the same but better at choosing tools
 ```
 
 Compile a program against the static library:
@@ -35,9 +37,10 @@ Which model for what:
 | Model | Chat | Tools | Thinking |
 |-------|------|-------|----------|
 | SmolLM2-135M | yes, simple | no | no |
-| Qwen3-0.6B | yes | yes | yes |
+| Qwen3-0.6B, 1.7B | yes | yes | yes |
+| Granite 4.0 350M | yes | yes, but often the wrong one | no |
 
-These two are tested with the chat module. Other models that use the same markers may work.
+These are tested with the chat module. Other models that use the same markers may work.
 
 ## Which level do I need?
 
@@ -100,7 +103,7 @@ int main(int argc, char **argv) {
 
 What happens:
 
-1. `cmol_chat_init` recognises the format from the model's special tokens. Pass your own `cmol_chat_format_t` instead of `NULL` for a family it doesn't know.
+1. `cmol_chat_init` recognises the format from the model's special tokens. Pass your own `cmol_chat_format_t` instead of `NULL` for a family it doesn't know, or to [change the wording](#changing-the-prompt-wording).
 2. `cmol_chat_system` and `cmol_chat_user` only queue text in `buf`.
 3. `cmol_chat_begin` hands the queue to the session. No inference yet.
 4. Each `cmol_chat_step` does at most one pass through the model, so it fits in a game loop. It returns `CMOL_STEP_PROMPT` while reading, `CMOL_STEP_TOKEN` while replying, `CMOL_STEP_DONE` at the end, or a negative error.
@@ -141,6 +144,7 @@ do {
 - **Check every call.** Small models invent tools, items and numbers, and the JSON can be malformed. Return an error as the result, such as `{"error": "unknown item"}`, and the model can react to it.
 - **A valid call can still be a wrong one.** In one of our runs the miller sold all his flour to a customer who had only asked whether he had any. Before a tool does something that matters, such as taking money, have your program ask the player.
 - A result makes `cmol_chat_pending` true: the model has to read it before it can answer. Limit the rounds, because a model can go on calling.
+- Small models sometimes forget a marker around a call. When the chat has tools, libcmol also accepts a reply that starts with `{"name":`, and a call that is never closed.
 - One reply can contain several calls. Queue one result for each, in order.
 - For a slow tool, finish the reply, do something else, and queue the result when it is ready.
 - Set `params.repeat_penalty = 1.0f`. The default penalises names and punctuation that a call has to repeat.
@@ -300,9 +304,33 @@ int main(int argc, char **argv) {
 - `cmol_begin` can interrupt a reply at any point. The text you pass is added after what the model has said so far, which is how the thinking cap works. An empty prompt lets it continue.
 - `cmol_generate` is the same loop with a callback.
 
+## Changing the prompt wording
+
+The system prompt and the tool descriptions are arguments: change them freely. The text the library puts around them, such as "You may call one or more functions...", and the markers are in a `cmol_chat_format_t`. To change some of it, copy the model's format and pass the copy:
+
+```c
+cmol_chat_format_t fmt = *cmol_chat_detect(model);   /* NULL if unknown: check */
+fmt.tools_open = "# Tools\n\nThese control the user's house.\n<tools>\n";
+cmol_chat_init(&chat, model, session, &fmt, buf, sizeof buf);
+```
+
+From Python:
+
+```python
+print(model.format_text("tools_open"))   # the model's own wording
+chat = model.chat("You run my house.", tools=tools,
+                  format={"tools_open": "# Tools\n\nThese control the user's house.\n<tools>\n"})
+```
+
+Other languages needn't know the struct: copy `cmol_chat_format_sizeof()` bytes from `cmol_chat_detect`, then use `cmol_chat_format_set(copy, "tools_open", text)`. The copy and its texts must stay in memory, at the same address, as long as the conversation.
+
+- The built-in wording is what the model was trained with, so other wording can make it call tools less well. Measure it: put the changes in a JSON file and run `eval/run.py` with and without `--format changes.json`.
+- `call_open` and `call_close` are what the library looks for in replies. If you change them, `tools_close` must tell the model to write the new ones.
+- Role names (`system`, `user`, `assistant`) and the order of the parts are fixed. For anything else, write the prompt yourself (level 3).
+
 ## Python and other languages
 
-`make shared` builds a library that any language with a C interface can load. There are no callbacks to deal with. Level 1 from Python, with nothing to install:
+`make shared` builds a library that any language with a C interface can load. There are no callbacks to deal with. For Python there is a small ready-made module, [`bindings/python/cmol.py`](../bindings/python/cmol.py). This is what it does inside, with nothing to install:
 
 ```python
 import ctypes as C, sys

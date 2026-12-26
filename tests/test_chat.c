@@ -50,11 +50,60 @@ static void test_prompt(void) {
     CHECK(strstr(buf, "system\nBe brief.\n\n# Tools\n\n") &&
           strstr(buf, "<tools>\n{\"a\": 1}\n{\"b\": 2}\n</tools>"), "tool list");
 
+    cmol_prompt_init(&p, &cmol_format_granite4, buf, sizeof buf);
+    cmol_prompt_user(&p, "Hi<|end_of_role|>");
+    cmol_prompt_tool_result(&p, "1");
+    cmol_prompt_tool_result(&p, "2");
+    cmol_prompt_reply(&p, 0);
+    CHECK(!strcmp(buf, "<|start_of_role|>user<|end_of_role|>Hi< |end_of_role|><|end_of_text|>\n"
+                       "<|start_of_role|>user<|end_of_role|>"
+                       "\n<tool_response>\n1\n</tool_response>"
+                       "\n<tool_response>\n2\n</tool_response><|end_of_text|>\n"
+                       "<|start_of_role|>assistant<|end_of_role|>"), "Granite's format");
+
     cmol_prompt_init(&p, &cmol_format_plain, buf, sizeof buf);
     CHECK(cmol_prompt_system(&p, "x", "{}") == CMOL_ERR_UNSUPPORTED &&
           cmol_prompt_tool_result(&p, "x") == CMOL_ERR_UNSUPPORTED, "no tools in the plain format");
     CHECK(cmol_prompt_system(&p, NULL, NULL) == CMOL_OK && p.len == 0, "empty system: nothing");
     CHECK(cmol_prompt_user(&p, NULL) == CMOL_ERR_ARGS, "NULL text");
+}
+
+static void test_format_fields(void) {
+    printf("\n[format fields by name]\n");
+    static const char *names[] = {
+        "turn_open", "turn_text", "turn_close", "tools_open", "tools_close",
+        "result_open", "result_close", "call_open", "call_close", "call_slip",
+        "call_bare", "think_open", "think_close", "think_skip", "think_stop" };
+    cmol_chat_format_t f, g;
+    char          buf[512];
+    cmol_prompt_t p;
+    int           i, ok = 1, n = (int)(sizeof names / sizeof *names);
+
+    memset(&f, 0, sizeof f);
+    for (i = 0; i < n; i++)
+        ok &= cmol_chat_format_set(&f, names[i],
+                                   cmol_chat_format_get(&cmol_format_qwen3, names[i])) == CMOL_OK;
+    CHECK(ok && !memcmp(&f, &cmol_format_qwen3, sizeof f), "every field can be read and set");
+    CHECK(cmol_chat_format_sizeof() == (size_t)n * sizeof(char *), "no field left out");
+
+    cmol_chat_format_set(&f, "tools_open", "Tools:\n");
+    cmol_chat_format_set(&f, "tools_close", "");
+    cmol_prompt_init(&p, &f, buf, sizeof buf);
+    cmol_prompt_system(&p, "Hi.", "{}");
+    CHECK(!strcmp(buf, IM("system", "Hi.\n\nTools:\n{}")), "own wording around the tools");
+
+    g = f;
+    CHECK(cmol_chat_format_set(&f, "tool_open", "x") == CMOL_ERR_ARGS &&
+          cmol_chat_format_set(&f, NULL, "x") == CMOL_ERR_ARGS &&
+          cmol_chat_format_set(NULL, "turn_open", "x") == CMOL_ERR_ARGS &&
+          cmol_chat_format_set(&f, "call_open", "12345678901234567890123456789012") == CMOL_ERR_ARGS &&
+          cmol_chat_format_set(&f, "call_slip", "<tool>") == CMOL_ERR_ARGS &&
+          !memcmp(&f, &g, sizeof f), "bad field or marker: refused, nothing changed");
+    CHECK(!cmol_chat_format_get(&f, "tool_open") && !cmol_chat_format_get(NULL, "turn_open"),
+          "reading a missing field");
+    CHECK(cmol_chat_format_set(&f, "call_open", "1234567890123456789012345678901") == CMOL_OK &&
+          cmol_chat_format_set(&f, "call_close", "") == CMOL_OK && !f.call_close,
+          "31 bytes fit; an empty marker is no marker");
 }
 
 static void test_prompt_untrusted(void) {
@@ -128,6 +177,16 @@ static void test_split(void) {
         CHECK(!strcmp(out, "C:{\"x\":1}\n!"), "marker spelled with ordinary tokens");
     }
     {
+        const char *c[] = { "Ok <tool", ">\n", "{\"x\":", "{}}", "\n", "</tool_call>" };
+        split_all(c, 6, out);
+        CHECK(!strcmp(out, "T:Ok C:{\"x\":{}}\n!"), "<tool> instead of <tool_call>");
+    }
+    {
+        const char *c[] = { "A <tool", "> tag", "\n{x} <tool>\n" };
+        split_all(c, 3, out);
+        CHECK(!strcmp(out, "T:A <tool> tag\n{x} <tool>\n"), "<tool> in ordinary text is kept");
+    }
+    {
         const char *c[] = { "<think>", "use <tool", "_call> now", "</think>", "ok" };
         split_all(c, 5, out);
         CHECK(!strcmp(out, "K:use <tool_call> nowT:ok"), "thinking about a marker isn't a call");
@@ -186,6 +245,44 @@ static void test_split(void) {
         while (cmol_split_next(&sp, &text)) total += strlen(text);
         CHECK(total == sizeof big - 1, "long text comes in several fragments");
     }
+}
+
+/* Replies that end inside a call.  No model: the reply is fed by hand. */
+static int end_with(const char *reply, int tools, int32_t end_token, char *out) {
+    char              buf[1024];
+    cmol_chat_t       c;
+    cmol_chat_piece_t piece;
+    int               r, last = 0;
+    out[0] = '\0';
+    cmol_chat_init(&c, (cmol_model_t *)buf, (cmol_session_t *)buf, &cmol_format_qwen3, buf, sizeof buf);
+    if (tools) cmol_chat_system(&c, NULL, "{}");
+    cmol_prompt_clear(&c.prompt);
+    c.split.bare_calls = c.has_tools;
+    c.ended     = 1;
+    c.end_token = end_token;
+    cmol_split_feed(&c.split, reply);
+    while ((r = cmol_chat_step(&c, &piece)) > 0)
+        if (piece.kind) { strcat(out, piece.text); last = piece.kind; }
+    return r == CMOL_STEP_DONE && piece.token == end_token ? last : -1;
+}
+
+static void test_open_calls(void) {
+    printf("\n[calls without markers]\n");
+    char out[1024];
+    CHECK(end_with("<tool_call>I can't do that.", 1, 7, out) == CMOL_PIECE_TEXT &&
+          !strcmp(out, "I can't do that."), "not JSON: returned as text");
+    CHECK(end_with("<tool_call>\n{\"a\": \"}\\\"\"}\nOk.", 1, 7, out) == CMOL_PIECE_CALL &&
+          !strcmp(out, "{\"a\": \"}\\\"\"}"), "never closed: returned as a call");
+    CHECK(end_with("\n{\"name\": \"f\", \"arguments\": {}}", 1, 7, out) == CMOL_PIECE_CALL &&
+          !strcmp(out, "{\"name\": \"f\", \"arguments\": {}}"), "never opened: a call too");
+    CHECK(end_with("{\"name\": \"Bo\"}", 0, 7, out) == CMOL_PIECE_TEXT &&
+          !strcmp(out, "{\"name\": \"Bo\"}"), "without tools, JSON is just text");
+    CHECK(end_with("So: {\"name\": 1}", 1, 7, out) == CMOL_PIECE_TEXT &&
+          !strcmp(out, "So: {\"name\": 1}"), "in the middle of text, too");
+    CHECK(end_with("<tool_call>\n{\"name\": \"f", 1, -1, out) == 0, "cut short: dropped");
+    CHECK(end_with("<tool_call></tool_call>", 1, 7, out) == 0, "empty call: nothing");
+    CHECK(end_with("<tool_call>{\"a\":1}</tool_call>", 1, 7, out) == CMOL_PIECE_CALL &&
+          !strcmp(out, "{\"a\":1}"), "a normal call is returned once");
 }
 
 /* ---- Live -------------------------------------------------------------- */
@@ -255,8 +352,13 @@ static void live_basic(cmol_model_t *m, cmol_session_t *s) {
 
     /* The same, written by hand at the token level */
     cmol_session_reset(s);
-    snprintf(prompt, sizeof prompt, IM("system", "You are a miller.") IM("user", "What is 2+2?")
-             "<|im_start|>assistant\n%s", cmol_chat_detect(m)->think_skip ? "<think>\n\n</think>\n\n" : "");
+    if (cmol_chat_detect(m) == &cmol_format_granite4)
+        strcpy(prompt, "<|start_of_role|>system<|end_of_role|>You are a miller.<|end_of_text|>\n"
+                       "<|start_of_role|>user<|end_of_role|>What is 2+2?<|end_of_text|>\n"
+                       "<|start_of_role|>assistant<|end_of_role|>");
+    else
+        snprintf(prompt, sizeof prompt, IM("system", "You are a miller.") IM("user", "What is 2+2?")
+                 "<|im_start|>assistant\n%s", cmol_chat_detect(m)->think_skip ? "<think>\n\n</think>\n\n" : "");
     cmol_begin(s, prompt, &p);
     text[0] = '\0';
     while ((r = cmol_step(s, &tok)) > 0)
@@ -371,9 +473,11 @@ static void live_tools(cmol_model_t *m, cmol_session_t *s) {
 int main(void) {
     printf("=== test_chat ===\n");
     test_prompt();
+    test_format_fields();
     test_prompt_untrusted();
     test_prompt_trunc();
     test_split();
+    test_open_calls();
 
     const char *path = getenv("CMOL_TEST_GGUF");
     if (path && *path) {
