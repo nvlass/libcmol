@@ -63,6 +63,8 @@ def _load_library():
         ("cmol_chat_begin", i, [ptr, C.POINTER(_Params)]),
         ("cmol_chat_step", i, [ptr, C.POINTER(_Piece)]),
         ("cmol_chat_rewind", i, [ptr, i]),
+        ("cmol_chat_save_file", i, [ptr, s]),
+        ("cmol_chat_load_file", i, [ptr, s]),
     ]:
         getattr(lib, fn).restype = res
         getattr(lib, fn).argtypes = args
@@ -171,6 +173,16 @@ class Chat:
 
     def rewind(self, mark):
         _check(_lib.cmol_chat_rewind(self._chat, mark))
+
+    def save(self, path):
+        """Write everything read so far to a file.  Queued messages: mark() reads them."""
+        _check(_lib.cmol_chat_save_file(self._chat, os.fsencode(path)))
+
+    def load(self, path):
+        """Continue a saved conversation, and return a position for rewind().  The model
+        must be the same.  On CmolError the chat is empty, without its system prompt."""
+        _check(_lib.cmol_chat_load_file(self._chat, os.fsencode(path)))
+        return _lib.cmol_session_pos(self._session)
 
     def close(self):
         if self._session:

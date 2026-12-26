@@ -371,6 +371,63 @@ static void live_basic(cmol_model_t *m, cmol_session_t *s) {
           && !cmol_chat_pending(&c), "message larger than the buffer");
 }
 
+static void live_save(cmol_model_t *m, cmol_session_t *s) {
+    printf("\n[Live: save and load]\n");
+    static char       buf[2048];
+    const char       *file = "build/tests/chat.tmp";
+    const char       *tool = "{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {}}}";
+    cmol_chat_t       c, d;
+    cmol_gen_params_t p = CMOL_DEFAULT_PARAMS;
+    reply_t           a, b;
+    FILE             *f;
+    int               has_tools = cmol_chat_detect(m)->tools_open != NULL, i, r, ok;
+    p.temperature    = 0.0f;
+    p.repeat_penalty = 1.0f;
+    p.max_new_tokens = 5; /* cut short: the turn is still open */
+
+    cmol_session_reset(s);
+    cmol_chat_init(&c, m, s, NULL, buf, sizeof buf);
+    cmol_chat_think_limit(&c, 0);
+    cmol_chat_system(&c, "You are a miller.", has_tools ? tool : NULL);
+    cmol_chat_user(&c, "Tell me about your mill.");
+    CHECK(cmol_chat_save_file(&c, file) == CMOL_ERR_ARGS, "not with messages queued");
+    run(&c, &p, &a);
+    CHECK(cmol_chat_save_file(&c, file) == CMOL_OK, "save");
+    p.max_new_tokens = 12;
+    cmol_chat_user(&c, "What is 2+2?");
+    run(&c, &p, &a);
+
+    cmol_session_reset(s);
+    cmol_chat_init(&d, m, s, NULL, buf, sizeof buf);
+    cmol_chat_think_limit(&d, 0);
+    cmol_chat_user(&d, "dropped by the load");
+    CHECK(cmol_chat_load_file(&d, file) == CMOL_OK && !cmol_chat_pending(&d), "load into a new chat");
+    CHECK(d.has_tools == has_tools, "remembers whether there are tools");
+    cmol_chat_user(&d, "What is 2+2?");
+    run(&d, &p, &b);
+    CHECK(a.r == CMOL_STEP_DONE && b.r == CMOL_STEP_DONE && a.text[0] && !strcmp(a.text, b.text),
+          "same reply as without saving");
+
+    for (i = 0, ok = 1; i < 20; i++) {
+        f = fopen(file, "r+b");
+        if (!f) { ok = 0; break; }
+        fseek(f, i, SEEK_SET); r = fgetc(f);
+        fseek(f, i, SEEK_SET); fputc(r ^ 1, f);
+        fclose(f);
+        ok = ok && cmol_chat_load_file(&d, file) != CMOL_OK && cmol_session_pos(s) == 0;
+        f = fopen(file, "r+b");
+        fseek(f, i, SEEK_SET); fputc(r, f);
+        fclose(f);
+    }
+    CHECK(ok && cmol_chat_load_file(&d, file) == CMOL_OK, "damage in the chat's own part is noticed");
+    cmol_chat_user(&d, "x");
+    CHECK(cmol_chat_load_file(&d, "build/tests/nothing-here") == CMOL_ERR_IO &&
+          !cmol_chat_pending(&d) && !d.has_tools && cmol_session_pos(s) == 0, "no such file: empty chat");
+    cmol_session_save_file(s, file);
+    CHECK(cmol_chat_load_file(&d, file) == CMOL_ERR_INVALID, "a bare session isn't a chat");
+    remove(file);
+}
+
 static void live_ctx_full(cmol_model_t *m, cmol_session_t *s) {
     printf("\n[Live: context full]\n");
     static char       buf[8192], text[4096];
@@ -489,6 +546,7 @@ int main(void) {
         if (m) {
             cmol_session_t *s = cmol_session_acquire(m);
             live_basic(m, s);
+            live_save(m, s);
             live_ctx_full(m, s);
             live_tools(m, s);
             cmol_session_release(s);

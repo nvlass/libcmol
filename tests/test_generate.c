@@ -602,6 +602,130 @@ static void live_test_rewind(cmol_model_t *m) {
     cmol_session_release(s);
 }
 
+/* A file in memory that fails after `cap` bytes. */
+typedef struct { unsigned char *buf; size_t len, cap, at; } mem_t;
+
+static int mem_write(void *ud, const void *data, size_t n) {
+    mem_t *f = (mem_t *)ud;
+    if (f->len + n > f->cap) return 1;
+    if (f->buf) memcpy(f->buf + f->len, data, n);
+    f->len += n;
+    return 0;
+}
+
+static int mem_read(void *ud, void *data, size_t n) {
+    mem_t *f = (mem_t *)ud;
+    if (f->at + n > f->len) return 1;
+    memcpy(data, f->buf + f->at, n);
+    f->at += n;
+    return 0;
+}
+
+static void live_test_save(const char *path, cmol_model_t *m) {
+    printf("\n[Live: save and load]\n");
+    cmol_session_t *s = m ? cmol_session_acquire(m) : NULL;
+    if (!s) { printf("  SKIP  (no model)\n"); return; }
+
+    const char       *file = "build/tests/session.tmp";
+    cmol_gen_params_t p = CMOL_DEFAULT_PARAMS;
+    mem_t   f = { NULL, 0, (size_t)-1, 0 };
+    int32_t a[8], b[8], tok;
+    int     na, nb, pos, i, ok;
+    size_t  at;
+    p.temperature    = 0.0f;
+    p.repeat_penalty = 1.0f;
+    p.max_new_tokens = 3;
+
+    /* Saved in the middle of a reply: the last token isn't in the cache yet. */
+    run_steps(s, "The miller is grumpy because", &p, a, 8);
+    pos = cmol_session_pos(s);
+    CHECK(cmol_session_save(s, mem_write, &f) == CMOL_OK && f.len > 0, "save, counting bytes");
+    f.cap = f.len;
+    f.len = 0;
+    f.buf = (unsigned char *)malloc(f.cap);
+    CHECK(f.buf && cmol_session_save(s, mem_write, &f) == CMOL_OK && f.len == f.cap, "save to memory");
+    CHECK(cmol_session_save_file(s, file) == CMOL_OK, "save to a file");
+    p.max_new_tokens = 8;
+    na = run_steps(s, "", &p, a, 8);
+
+    {
+        /* Another instance with another context size, as after a restart */
+        cmol_config_t   cfg = CMOL_DEFAULT_CONFIG;
+        cmol_model_t   *m2;
+        cmol_session_t *s2;
+        cfg.max_sessions = 1;
+        cfg.max_ctx      = pos + 20;
+        m2 = cmol_load(path, &cfg, NULL);
+        s2 = m2 ? cmol_session_acquire(m2) : NULL;
+        CHECK(s2 && cmol_session_load_file(s2, file) == CMOL_OK && cmol_session_pos(s2) == pos,
+              "load into a new instance with a smaller context");
+        nb = s2 ? run_steps(s2, "", &p, b, 8) : 0;
+        CHECK(na > 0 && na == nb && !memcmp(a, b, (size_t)na * sizeof a[0]),
+              "the reply goes on with the same tokens");
+        cmol_free(m2);
+
+        cfg.max_ctx = pos - 1;
+        m2 = cmol_load(path, &cfg, NULL);
+        s2 = m2 ? cmol_session_acquire(m2) : NULL;
+        CHECK(s2 && cmol_session_load_file(s2, file) == CMOL_ERR_CTX_FULL && cmol_session_pos(s2) == 0,
+              "too many tokens for the context: CTX_FULL, session empty");
+        cmol_free(m2);
+    }
+    remove(file);
+
+    f.at = 0;
+    run_steps(s, " Meanwhile, the king of France", &p, b, 8);
+    CHECK(cmol_session_load(s, mem_read, &f) == CMOL_OK && f.at == f.len, "load over another conversation");
+    nb = run_steps(s, "", &p, b, 8);
+    CHECK(na == nb && !memcmp(a, b, (size_t)na * sizeof a[0]), "same tokens again");
+
+    /* Damage must be noticed: every byte of the header and the checksum, and
+     * samples of what is in between. */
+    for (ok = 1, i = 0; i < 32 + 16 + 8; i++) {
+        cmol_err_t e;
+        at = i < 32 ? (size_t)i
+           : i < 48 ? 32 + (f.len - 40) / 16 * (size_t)(i - 32) + (size_t)i % 4
+                    : f.len - (size_t)(56 - i);
+        f.buf[at] ^= 0x40;
+        f.at = 0;
+        e = cmol_session_load(s, mem_read, &f);
+        ok = ok && e != CMOL_OK && cmol_session_pos(s) == 0;
+        f.buf[at] ^= 0x40;
+    }
+    CHECK(ok, "a changed byte anywhere is noticed, session empty");
+
+    f.at = 0;
+    f.buf[8] ^= 1;
+    CHECK(cmol_session_load(s, mem_read, &f) == CMOL_ERR_MISMATCH, "another model: MISMATCH");
+    f.buf[8] ^= 1;
+    f.at = 0;
+    f.len--;
+    CHECK(cmol_session_load(s, mem_read, &f) == CMOL_ERR_IO && cmol_session_pos(s) == 0,
+          "cut short: IO, session empty");
+    f.at = f.len = 0;
+    CHECK(cmol_session_load(s, mem_read, &f) == CMOL_ERR_IO, "empty file: IO");
+    CHECK(cmol_session_load_file(s, "build/tests/nothing-here") == CMOL_ERR_IO, "no such file: IO");
+
+    CHECK(cmol_session_save(s, mem_write, &f) == CMOL_OK, "save an empty session");
+    f.at = 0;
+    CHECK(cmol_session_load(s, mem_read, &f) == CMOL_OK && cmol_session_pos(s) == 0, "and load it");
+    f.len = 0;
+    f.cap = 40;
+    run_steps(s, "Hello", &p, b, 8);
+    CHECK(cmol_session_save(s, mem_write, &f) == CMOL_ERR_IO, "disk full while saving: IO");
+
+    cmol_session_reset(s);
+    cmol_begin(s, "The miller is grumpy because", &p);
+    for (i = 0; i < 2; i++) cmol_step(s, &tok);
+    CHECK(cmol_session_save(s, mem_write, &f) == CMOL_ERR_ARGS, "not while a prompt is being read");
+    CHECK(cmol_session_save(NULL, mem_write, &f) == CMOL_ERR_ARGS &&
+          cmol_session_save(s, NULL, &f) == CMOL_ERR_ARGS &&
+          cmol_session_load(NULL, mem_read, &f) == CMOL_ERR_ARGS &&
+          cmol_session_load_file(s, NULL) == CMOL_ERR_ARGS, "NULL arguments");
+    free(f.buf);
+    cmol_session_release(s);
+}
+
 static void live_test_ctx_full(cmol_model_t *m) {
     printf("\n[Live: prompt larger than the space left]\n");
     cmol_session_t *s = m ? cmol_session_acquire(m) : NULL;
@@ -744,6 +868,7 @@ int main(void) {
     live_test_interleave(m);
     live_test_continue(m);
     live_test_rewind(m);
+    live_test_save(gguf_path, m);
     live_test_ctx_full(m);
     live_test_repeat_window(m);
 

@@ -24,6 +24,7 @@
 #include "attn.c"    /* uses the above helpers; defines cmol_attn_forward       */
 #include "sampler.c"
 #include "api.c"
+#include "save.c"
 #ifndef CMOL_NO_CHAT
 #  include "chat.c"  /* public API only */
 #endif

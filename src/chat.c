@@ -8,6 +8,9 @@
 #include "../include/cmol_chat.h"
 
 #include <stddef.h>
+#ifndef CMOL_NO_FILES
+#  include <stdio.h>
+#endif
 #include <string.h>
 
 #define CHATML_TURNS                 \
@@ -578,13 +581,97 @@ int cmol_chat_step(cmol_chat_t *c, cmol_chat_piece_t *piece) {
     return err == CMOL_OK ? CMOL_STEP_TOKEN : (int)err;
 }
 
-cmol_err_t cmol_chat_rewind(cmol_chat_t *c, int pos) {
-    cmol_err_t err = cmol_session_rewind(c->session, pos);
-    if (err != CMOL_OK) return err;
+/* Forget everything but the session: messages, call and output in progress. */
+static void restart(cmol_chat_t *c, int turn) {
     drop_call(c);
     cmol_prompt_clear(&c->prompt);
-    c->prompt.turn = TURN_NONE;
+    c->prompt.turn = turn;
     start_split(c);
     c->ended = 0;
+}
+
+cmol_err_t cmol_chat_rewind(cmol_chat_t *c, int pos) {
+    cmol_err_t err = cmol_session_rewind(c->session, pos);
+    if (err == CMOL_OK) restart(c, TURN_NONE);
+    return err;
+}
+
+/* =========================================================================
+ * Saved conversations: five words, then the session
+ * ====================================================================== */
+
+#define CHAT_SAVE_MAGIC   0x54484343u /* "CCHT" */
+#define CHAT_SAVE_VERSION 1u
+
+cmol_err_t cmol_chat_save(const cmol_chat_t *c, cmol_write_fn_t write, void *ud) {
+    uint32_t h[5] = { CHAT_SAVE_MAGIC, CHAT_SAVE_VERSION, 0, 0, 0 };
+    if (!c || !write || cmol_chat_pending(c)) return CMOL_ERR_ARGS;
+    h[2] = (uint32_t)c->prompt.turn;
+    h[3] = (uint32_t)c->has_tools;
+    h[4] = ~(h[2] << 1 | h[3]);
+    if (write(ud, h, sizeof h) != 0) return CMOL_ERR_IO;
+    return cmol_session_save(c->session, write, ud);
+}
+
+static void forget(cmol_chat_t *c) {
+    c->has_tools = 0;
+    restart(c, TURN_NONE);
+    cmol_session_reset(c->session);
+}
+
+cmol_err_t cmol_chat_load(cmol_chat_t *c, cmol_read_fn_t read, void *ud) {
+    uint32_t   h[5];
+    cmol_err_t err;
+    if (!c || !read) return CMOL_ERR_ARGS;
+    forget(c);
+
+    if (read(ud, h, sizeof h) != 0) return CMOL_ERR_IO;
+    if (h[0] != CHAT_SAVE_MAGIC)    return CMOL_ERR_INVALID;
+    if (h[1] != CHAT_SAVE_VERSION)  return CMOL_ERR_MISMATCH;
+    if (h[2] > TURN_RESULTS || h[3] > 1 || h[4] != ~(h[2] << 1 | h[3]))
+        return CMOL_ERR_INVALID;
+    err = cmol_session_load(c->session, read, ud);
+    if (err != CMOL_OK) return err;
+
+    c->has_tools = (int)h[3];
+    restart(c, (int)h[2]);
     return CMOL_OK;
 }
+
+#ifndef CMOL_NO_FILES
+
+cmol_err_t cmol_chat_save_file(const cmol_chat_t *c, const char *path) {
+    FILE      *f;
+    cmol_err_t err;
+    if (!c || !path || cmol_chat_pending(c)) return CMOL_ERR_ARGS;
+    f = fopen(path, "wb");
+    if (!f) return CMOL_ERR_IO;
+    err = cmol_chat_save(c, cmol_file_write, f);
+    if (fclose(f) != 0 && err == CMOL_OK) err = CMOL_ERR_IO;
+    return err;
+}
+
+cmol_err_t cmol_chat_load_file(cmol_chat_t *c, const char *path) {
+    FILE      *f;
+    cmol_err_t err;
+    if (!c || !path) return CMOL_ERR_ARGS;
+    f = fopen(path, "rb");
+    if (!f) { forget(c); return CMOL_ERR_IO; }
+    err = cmol_chat_load(c, cmol_file_read, f);
+    fclose(f);
+    return err;
+}
+
+#else
+
+cmol_err_t cmol_chat_save_file(const cmol_chat_t *c, const char *path) {
+    (void)c; (void)path;
+    return CMOL_ERR_UNSUPPORTED;
+}
+
+cmol_err_t cmol_chat_load_file(cmol_chat_t *c, const char *path) {
+    (void)c; (void)path;
+    return CMOL_ERR_UNSUPPORTED;
+}
+
+#endif

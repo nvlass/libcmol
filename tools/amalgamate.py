@@ -28,6 +28,7 @@ SOURCES = [
     "src/attn.c",
     "src/sampler.c",
     "src/api.c",
+    "src/save.c",
     "src/chat.c",
 ]
 
