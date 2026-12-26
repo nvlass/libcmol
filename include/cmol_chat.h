@@ -41,6 +41,10 @@ typedef struct {
     const char *result_close;
     const char *call_open;     /* around each tool call in a reply         */
     const char *call_close;
+    const char *call_slip;     /* wrong call_open some models write; ends in
+                                  the call's own {                         */
+    const char *call_bare;     /* start of a call without call_open; used only
+                                  if cmol_split_t.bare_calls is set        */
     const char *think_open;    /* around the thinking part of a reply      */
     const char *think_close;
     const char *think_skip;    /* start of a reply that shouldn't think    */
@@ -49,6 +53,7 @@ typedef struct {
 
 extern const cmol_chat_format_t cmol_format_plain; /* ChatML only: SmolLM2  */
 extern const cmol_chat_format_t cmol_format_qwen3; /* + tools and thinking  */
+extern const cmol_chat_format_t cmol_format_granite4; /* tools, no thinking */
 
 /* The format for a model, judged by its special tokens; NULL if unknown. */
 const cmol_chat_format_t *cmol_chat_detect(cmol_model_t *m);
@@ -103,6 +108,9 @@ void cmol_prompt_clear(cmol_prompt_t *p);
 typedef struct {
     const cmol_chat_format_t *fmt;
     int         kind;      /* the kind of text we are inside of */
+    int         bare_calls; /* 1 = text starting with call_bare is a tool call.
+                              cmol_chat_* sets it when there are tools.  Such a
+                              call has no CMOL_PIECE_CALL_END of its own.  */
     /* internal */
     int         next;
     int         trim;
@@ -174,6 +182,7 @@ typedef struct {
     size_t            cap;
     size_t            call_len;
     int               call_done;
+    int               has_tools;
 } cmol_chat_t;
 
 /*
@@ -205,7 +214,9 @@ cmol_err_t cmol_chat_begin(cmol_chat_t *c, const cmol_gen_params_t *params);
 
 /* Like cmol_step, with a labelled piece instead of a token.
  * CMOL_ERR_TRUNC if a tool call doesn't fit in the buffer; the reply ends there.
- * A call cut short by max_new_tokens or a full context is not returned. */
+ * A call the model forgot to close is still returned when the reply ends; if it
+ * isn't JSON, it is returned as text.  One cut short by max_new_tokens or a full
+ * context is dropped. */
 int cmol_chat_step(cmol_chat_t *c, cmol_chat_piece_t *piece);
 
 /*

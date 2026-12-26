@@ -1,6 +1,6 @@
 # libcmol
 
-Minimal, embeddable C inference library for small language models: SmolLM2 (135M, 360M, 1.7B), [SmolLM3](https://huggingface.co/HuggingFaceTB/SmolLM3-3B) and Qwen3.
+Minimal, embeddable C inference library for small language models: SmolLM2 (135M, 360M, 1.7B), [SmolLM3](https://huggingface.co/HuggingFaceTB/SmolLM3-3B), Qwen3 and Granite 4.0 (without Mamba layers).
 
 ## Goals
 

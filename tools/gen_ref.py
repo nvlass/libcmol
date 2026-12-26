@@ -88,6 +88,11 @@ def load_hparams(reader):
         d_head=d_head, rope_split=arch == "qwen3", d_ffn=d_ffn, vocab=vocab,
         eps=eps, freq=freq, nrope_interval=nrope_interval,
         tie_embd="output.weight" not in tmap,
+        # Granite's fixed multipliers
+        embd_scale=float(field_scalar(reader, p + "embedding_scale", 1.0)),
+        residual_scale=float(field_scalar(reader, p + "residual_scale", 1.0)),
+        attn_scale=float(field_scalar(reader, p + "attention.scale", d_head ** -0.5)),
+        logit_scale=float(field_scalar(reader, p + "logit_scale", 1.0)),
     )
 
 
@@ -139,7 +144,7 @@ class RefModel:
 
         # 1. Token embedding
         embd = self.get("token_embd.weight")   # [vocab, d]
-        x    = embd[token_id].copy()
+        x    = embd[token_id] * hp["embd_scale"]
 
         # 2. Transformer layers
         for layer in range(hp["n_layers"]):
@@ -202,7 +207,7 @@ class RefModel:
 
             # GQA scaled dot-product attention
             seqlen   = pos + 1
-            scale    = 1.0 / np.sqrt(float(dh))
+            scale    = hp["attn_scale"]
             attn_out = np.zeros(n_h * dh, np.float32)
 
             for h in range(n_h):
@@ -217,7 +222,7 @@ class RefModel:
                 w_attn /= w_attn.sum()
                 attn_out[h*dh:(h+1)*dh] = w_attn @ V
 
-            x = x + self.get(pfx + "attn_output.weight") @ attn_out
+            x = x + hp["residual_scale"] * (self.get(pfx + "attn_output.weight") @ attn_out)
 
             # ---- FFN (SwiGLU) --------------------------------------------
             x_norm = self.rms_norm(x, pfx + "ffn_norm.weight")
@@ -225,12 +230,12 @@ class RefModel:
             gate = self.get(pfx + "ffn_gate.weight") @ x_norm  # [d_ffn]
             up   = self.get(pfx + "ffn_up.weight")   @ x_norm  # [d_ffn]
             silu = gate / (1.0 + np.exp(-gate))                # SiLU
-            x    = x + self.get(pfx + "ffn_down.weight") @ (silu * up)
+            x    = x + hp["residual_scale"] * (self.get(pfx + "ffn_down.weight") @ (silu * up))
 
         # 3. Final norm + LM head
         x_norm = self.rms_norm(x, "output_norm.weight")
         lm     = "token_embd.weight" if hp["tie_embd"] else "output.weight"
-        return self.get(lm) @ x_norm   # [vocab]
+        return self.get(lm) @ x_norm / hp["logit_scale"]   # [vocab]
 
 
 # ---------------------------------------------------------------------------

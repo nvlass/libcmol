@@ -462,6 +462,10 @@ typedef struct {
     const char *result_close;
     const char *call_open;     /* around each tool call in a reply         */
     const char *call_close;
+    const char *call_slip;     /* wrong call_open some models write; ends in
+                                  the call's own {                         */
+    const char *call_bare;     /* start of a call without call_open; used only
+                                  if cmol_split_t.bare_calls is set        */
     const char *think_open;    /* around the thinking part of a reply      */
     const char *think_close;
     const char *think_skip;    /* start of a reply that shouldn't think    */
@@ -470,6 +474,7 @@ typedef struct {
 
 extern const cmol_chat_format_t cmol_format_plain; /* ChatML only: SmolLM2  */
 extern const cmol_chat_format_t cmol_format_qwen3; /* + tools and thinking  */
+extern const cmol_chat_format_t cmol_format_granite4; /* tools, no thinking */
 
 /* The format for a model, judged by its special tokens; NULL if unknown. */
 const cmol_chat_format_t *cmol_chat_detect(cmol_model_t *m);
@@ -524,6 +529,9 @@ void cmol_prompt_clear(cmol_prompt_t *p);
 typedef struct {
     const cmol_chat_format_t *fmt;
     int         kind;      /* the kind of text we are inside of */
+    int         bare_calls; /* 1 = text starting with call_bare is a tool call.
+                              cmol_chat_* sets it when there are tools.  Such a
+                              call has no CMOL_PIECE_CALL_END of its own.  */
     /* internal */
     int         next;
     int         trim;
@@ -595,6 +603,7 @@ typedef struct {
     size_t            cap;
     size_t            call_len;
     int               call_done;
+    int               has_tools;
 } cmol_chat_t;
 
 /*
@@ -626,7 +635,9 @@ cmol_err_t cmol_chat_begin(cmol_chat_t *c, const cmol_gen_params_t *params);
 
 /* Like cmol_step, with a labelled piece instead of a token.
  * CMOL_ERR_TRUNC if a tool call doesn't fit in the buffer; the reply ends there.
- * A call cut short by max_new_tokens or a full context is not returned. */
+ * A call the model forgot to close is still returned when the reply ends; if it
+ * isn't JSON, it is returned as text.  One cut short by max_new_tokens or a full
+ * context is dropped. */
 int cmol_chat_step(cmol_chat_t *c, cmol_chat_piece_t *piece);
 
 /*
@@ -816,6 +827,10 @@ typedef struct {
                                     * Must equal d_head.                  */
     int     rope_split;            /* RoPE pairs (i, i+d_head/2) instead of
                                     * (2i, 2i+1); implied by the arch     */
+
+    /* Granite's fixed multipliers; 0 = not used.  attn_scale replaces
+     * 1/sqrt(d_head), logits are divided by logit_scale.                 */
+    float   embd_scale, residual_scale, attn_scale, logit_scale;
 
     /* Metadata sizes from cmol_gguf_peek(), used to size the arena.      */
     int     n_vocab_entries;
@@ -1676,6 +1691,12 @@ static const uint8_t GV_WIDTH[] = {1,1,2,2,4,4,4,1,0,0,8,8,8};
 #define SUFFIX_ROPE_DIM     "rope.dimension_count"
 #define SUFFIX_ROPE_SCALING "rope.scaling.type"   /* YARN etc. — Phase 5 */
 
+#define SUFFIX_EMBD_SCALE   "embedding_scale"
+#define SUFFIX_RESID_SCALE  "residual_scale"
+#define SUFFIX_ATTN_SCALE   "attention.scale"
+#define SUFFIX_LOGIT_SCALE  "logit_scale"
+#define SUFFIX_USE_ROPE     "rope.scaling.finetuned" /* Granite only: 0 = no RoPE */
+
 /* Non-prefixed keys */
 #define K_ARCH        "general.architecture"
 #define K_TOK_TOKENS  "tokenizer.ggml.tokens"
@@ -1790,6 +1811,20 @@ static void skip_value(gcur_t *c, gv_type_t t) {
     if (c->err) return;
     for (uint64_t i = 0; i < n && !c->err; i++)
         skip_scalar(c, et);
+}
+
+/* A setting stored once per layer: its value if all layers agree, else -1. */
+static int read_uniform(gcur_t *c) {
+    gv_type_t et = (gv_type_t)gcur_u32(c);
+    uint64_t  n  = gcur_u64(c), i;
+    int       first = 0, same = et == GV_INT32 || et == GV_UINT32;
+    for (i = 0; i < n && !c->err; i++) {
+        if (!same) { skip_scalar(c, et); continue; }
+        int v = gcur_i32(c);
+        if (i == 0) first = v;
+        else if (v != first) same = 0;
+    }
+    return same && first >= 0 ? first : -1;
 }
 
 /* =========================================================================
@@ -1958,6 +1993,8 @@ static cmol_err_t read_kv(gcur_t *c, cmol_arena_t *a, char *arch,
         uint8_t v = gcur_u8(c);
         if (c->err) return CMOL_ERR_INVALID;
         if (!strcmp(key, K_TOK_ADD_BOS)) tok->add_bos = v ? 1 : 0;
+        else if (!v && !strcmp(arch, "granite") && kmatch(key, arch, SUFFIX_USE_ROPE))
+            hp->no_rope_layer_interval = 1;
         return CMOL_OK;
     }
 
@@ -1967,10 +2004,19 @@ static cmol_err_t read_kv(gcur_t *c, cmol_arena_t *a, char *arch,
         if (c->err) return CMOL_ERR_INVALID;
         if      (kmatch(key, arch, SUFFIX_ROPE_BASE)) hp->rope_freq_base = v;
         else if (kmatch(key, arch, SUFFIX_RMS_EPS))   hp->rms_norm_eps   = v;
+        else if (kmatch(key, arch, SUFFIX_EMBD_SCALE))  hp->embd_scale     = v;
+        else if (kmatch(key, arch, SUFFIX_RESID_SCALE)) hp->residual_scale = v;
+        else if (kmatch(key, arch, SUFFIX_ATTN_SCALE))  hp->attn_scale     = v;
+        else if (kmatch(key, arch, SUFFIX_LOGIT_SCALE)) hp->logit_scale    = v;
         return CMOL_OK;
     }
 
     /* ---- Arrays ------------------------------------------------------ */
+    if (vtype == GV_ARRAY && kmatch(key, arch, SUFFIX_KV_HEADS)) {
+        hp->n_kv_heads = read_uniform(c);
+        return c->err ? CMOL_ERR_INVALID : CMOL_OK;
+    }
+
     if (vtype == GV_ARRAY) {
         gv_type_t et    = (gv_type_t)gcur_u32(c);
         uint64_t  count = gcur_u64(c);
@@ -2027,7 +2073,7 @@ static cmol_err_t read_kv(gcur_t *c, cmol_arena_t *a, char *arch,
 
 static int arch_supported(const char *arch) {
     return !strcmp(arch, "llama") || !strcmp(arch, "smollm3")
-        || !strcmp(arch, "qwen3");
+        || !strcmp(arch, "qwen3") || !strcmp(arch, "granite");
 }
 
 /* Settings implied by the architecture but absent from the file.
@@ -2081,6 +2127,7 @@ cmol_err_t cmol_gguf_check_supported(const cmol_hparams_t *hp,
                                      const cmol_tensor_t  *tensors, int n) {
     int i;
     if (!arch_supported(hp->arch))                        return CMOL_ERR_UNSUPPORTED;
+    if (hp->n_kv_heads < 0)                               return CMOL_ERR_UNSUPPORTED;
     if (hp->yarn_factor_x100 != 0)                        return CMOL_ERR_UNSUPPORTED;
     if (hp->rope_dim != 0 && hp->rope_dim != hp->d_head)  return CMOL_ERR_UNSUPPORTED;
     for (i = 0; i < n; i++) {
@@ -2290,6 +2337,8 @@ cmol_err_t cmol_gguf_peek(const cmol_mmap_t *mmap,
             float v = gcur_f32(&c);
             if      (kmatch(key, arch, SUFFIX_ROPE_BASE))  hp.rope_freq_base = v;
             else if (kmatch(key, arch, SUFFIX_RMS_EPS))    hp.rms_norm_eps   = v;
+        } else if (have_key && vtype == GV_ARRAY && kmatch(key, arch, SUFFIX_KV_HEADS)) {
+            hp.n_kv_heads = read_uniform(&c);
         } else if (have_key && vtype == GV_ARRAY &&
                    (!strcmp(key, K_TOK_TOKENS) || !strcmp(key, K_TOK_MERGES))) {
             size_t    start = c.pos;
@@ -2307,7 +2356,7 @@ cmol_err_t cmol_gguf_peek(const cmol_mmap_t *mmap,
         }
     }
 
-    if (!c.err && !arch_supported(hp.arch)) {
+    if (!c.err && (!arch_supported(hp.arch) || hp.n_kv_heads < 0)) {
         err = CMOL_ERR_UNSUPPORTED;
     } else if (!c.err) {
         arch_defaults(&hp);
@@ -4488,6 +4537,8 @@ static float *model_run(const cmol_model_t  *model,
     int kv    = hp->n_kv_heads * hp->d_head;
     int ctx   = kvcache->max_tokens;
     int d_ffn = hp->d_ffn;
+    int i;
+    float residual = hp->residual_scale != 0.0f ? hp->residual_scale : 1.0f;
 
     /* Scratch layout (see file-top comment for the full table) */
     float *scratch   = session->scratch;
@@ -4510,6 +4561,8 @@ static float *model_run(const cmol_model_t  *model,
         size_t row = cmol__row_bytes(d, embd->dtype);
         cmol_dequant_row((const uint8_t *)embd->data + (size_t)token * row,
                          x, d, embd->dtype);
+        if (hp->embd_scale != 0.0f)
+            for (i = 0; i < d; i++) x[i] *= hp->embd_scale;
     }
 
     /* ── 2. Transformer layers ──────────────────────────────────────── */
@@ -4528,7 +4581,7 @@ static float *model_run(const cmol_model_t  *model,
                           kvcache, tensors, n_tens);
 
         /* Residual */
-        { int i; for (i = 0; i < d; i++) x[i] += attn_out[i]; }
+        for (i = 0; i < d; i++) x[i] += residual * attn_out[i];
 
         /* ---- 2b. FFN sub-layer (SwiGLU) ----------------------------- */
         cmol_tensor_t *ffn_norm =
@@ -4555,7 +4608,7 @@ static float *model_run(const cmol_model_t  *model,
                    d, d_ffn, 1, ffn_down_w->dtype);
 
         /* Residual */
-        { int i; for (i = 0; i < d; i++) x[i] += attn_out[i]; }
+        for (i = 0; i < d; i++) x[i] += residual * attn_out[i];
     }
 
     if (!want_logits) return logits;
@@ -4572,6 +4625,8 @@ static float *model_run(const cmol_model_t  *model,
 
     kn->matmul(logits, lm_head->data, xnorm,
                hp->vocab_size, d, 1, lm_head->dtype);
+    if (hp->logit_scale != 0.0f)
+        for (i = 0; i < hp->vocab_size; i++) logits[i] /= hp->logit_scale;
 
     return logits;
 }
@@ -4735,7 +4790,8 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     }
 
     /* ── 5. GQA scaled dot-product attention ────────────────────────── */
-    float scale  = 1.0f / sqrtf((float)d_head);
+    float scale  = hp->attn_scale != 0.0f ? hp->attn_scale
+                                          : 1.0f / sqrtf((float)d_head);
     int   seqlen = pos + 1;   /* positions 0 .. pos inclusive */
     int   stride = n_kv_heads * d_head;
     int   h;
@@ -5625,10 +5681,35 @@ const cmol_chat_format_t cmol_format_qwen3 = {
     .result_close = "\n</tool_response>",
     .call_open    = "<tool_call>",
     .call_close   = "</tool_call>",
+    .call_slip    = "<tool>\n{",
+    .call_bare    = "{\"name\":",
     .think_open   = "<think>",
     .think_close  = "</think>",
     .think_skip   = "<think>\n\n</think>\n\n",
     .think_stop   = "\n</think>\n\n",
+};
+
+/* From the chat template in Granite 4.0's GGUF files. */
+const cmol_chat_format_t cmol_format_granite4 = {
+    .turn_open    = "<|start_of_role|>",
+    .turn_text    = "<|end_of_role|>",
+    .turn_close   = "<|end_of_text|>\n",
+    .tools_open   = "You are a helpful assistant with access to the following tools. "
+                    "You may call one or more tools to assist with the user query.\n\n"
+                    "You are provided with function signatures within <tools></tools> XML tags:\n"
+                    "<tools>\n",
+    .tools_close  = "\n</tools>\n\n"
+                    "For each tool call, return a json object with function name and "
+                    "arguments within <tool_call></tool_call> XML tags:\n"
+                    "<tool_call>\n"
+                    "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
+                    "</tool_call>. If a tool does not exist in the provided list of tools, notify "
+                    "the user that you do not have the ability to fulfill the request.",
+    .result_open  = "\n<tool_response>\n",
+    .result_close = "\n</tool_response>",
+    .call_open    = "<tool_call>",
+    .call_close   = "</tool_call>",
+    .call_bare    = "{\"name\":",
 };
 
 static int is_one_token(cmol_model_t *m, const char *s) {
@@ -5642,6 +5723,9 @@ static int is_one_token(cmol_model_t *m, const char *s) {
 
 const cmol_chat_format_t *cmol_chat_detect(cmol_model_t *m) {
     const cmol_chat_format_t *q = &cmol_format_qwen3;
+    if (m && is_one_token(m, "<|start_of_role|>") && is_one_token(m, "<|end_of_role|>") &&
+        is_one_token(m, q->call_open) && is_one_token(m, q->call_close))
+        return &cmol_format_granite4;
     if (!m || !is_one_token(m, "<|im_start|>") || !is_one_token(m, "<|im_end|>"))
         return NULL;
     if (is_one_token(m, q->call_open)  && is_one_token(m, q->call_close) &&
@@ -5772,8 +5856,8 @@ cmol_err_t cmol_prompt_tool_result(cmol_prompt_t *p, const char *text) {
     if (!text) return CMOL_ERR_ARGS;
     if (!p->fmt->result_open) return CMOL_ERR_UNSUPPORTED;
     /* Consecutive results share one turn, which stays open for the next. */
-    if (p->turn == TURN_RESULTS) put(p, "\n");
-    else                         open_turn(p, "user");
+    if (p->turn != TURN_RESULTS)          open_turn(p, "user");
+    else if (*p->fmt->result_open != '\n') put(p, "\n");
     put(p, p->fmt->result_open);
     put_untrusted(p, text);
     put(p, p->fmt->result_close);
@@ -5796,6 +5880,7 @@ cmol_err_t cmol_prompt_reply(cmol_prompt_t *p, int think) {
 void cmol_split_init(cmol_split_t *sp, const cmol_chat_format_t *fmt) {
     sp->fmt    = fmt;
     sp->kind   = CMOL_PIECE_TEXT;
+    sp->bare_calls = 0;
     sp->next   = 0;
     sp->trim   = 1;
     sp->exact  = 0;
@@ -5811,11 +5896,14 @@ static int match_marker(const cmol_split_t *sp, const char *s, size_t n, int any
     const struct { const char *marker; int next, here; } all[] = {
         { f->think_open,  CMOL_PIECE_THINK, sp->kind == CMOL_PIECE_TEXT },
         { f->call_open,   CMOL_PIECE_CALL,  sp->kind == CMOL_PIECE_TEXT },
+        { any ? NULL : f->call_slip, CMOL_PIECE_CALL, sp->kind == CMOL_PIECE_TEXT },
+        { any ? NULL : f->call_bare, CMOL_PIECE_CALL,
+          sp->kind == CMOL_PIECE_TEXT && sp->trim && sp->bare_calls },
         { f->think_close, CMOL_PIECE_TEXT,  sp->kind != CMOL_PIECE_CALL },
         { f->call_close,  CMOL_PIECE_TEXT,  sp->kind != CMOL_PIECE_THINK },
     };
     int i, maybe = 0;
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < 6; i++) {
         if (!all[i].marker || !(any || all[i].here)) continue;
         if (strncmp(s, all[i].marker, n) != 0) continue;
         if (all[i].marker[n] == '\0') return all[i].next;
@@ -5871,7 +5959,19 @@ int cmol_split_next(cmol_split_t *sp, const char **text) {
         sp->hold[sp->n_hold++] = *sp->in++;
         while (sp->n_hold) {
             int k = match_marker(sp, sp->hold, (size_t)sp->n_hold, 0);
-            if (k > 0) { sp->next = k; sp->n_hold = 0; }
+            if (k > 0) {
+                const cmol_chat_format_t *f = sp->fmt;
+                size_t m = (size_t)sp->n_hold;
+                sp->next   = k;
+                sp->n_hold = 0;
+                /* These two markers contain the start of the call: keep it. */
+                if (f->call_bare && !strncmp(sp->hold, f->call_bare, m))
+                    sp->n_hold = (int)m;
+                else if (f->call_slip && !strncmp(sp->hold, f->call_slip, m)) {
+                    sp->hold[0] = '{';
+                    sp->n_hold  = 1;
+                }
+            }
             if (k < 0 && sp->n_hold < (int)sizeof sp->hold) break;
             if (k > 0) break;
             sp->out[n++] = sp->hold[0];
@@ -5904,8 +6004,15 @@ cmol_err_t cmol_chat_init(cmol_chat_t *c, cmol_model_t *m, cmol_session_t *s,
     return CMOL_OK;
 }
 
+static void start_split(cmol_chat_t *c) {
+    cmol_split_init(&c->split, c->prompt.fmt);
+    c->split.bare_calls = c->has_tools;
+}
+
 cmol_err_t cmol_chat_system(cmol_chat_t *c, const char *text, const char *tools) {
-    return cmol_prompt_system(&c->prompt, text, tools);
+    cmol_err_t err = cmol_prompt_system(&c->prompt, text, tools);
+    if (err == CMOL_OK && tools && *tools) c->has_tools = 1;
+    return err;
 }
 
 cmol_err_t cmol_chat_user(cmol_chat_t *c, const char *text) {
@@ -5935,14 +6042,41 @@ static cmol_err_t collect_call(cmol_chat_t *c, const char *text) {
     return CMOL_OK;
 }
 
-static const char *finish_call(cmol_chat_t *c) {
+static char *finish_call(cmol_chat_t *c) {
     char  *call = c->prompt.buf + c->prompt.cap;
     size_t n    = c->call_len;
     c->call_done = 1;
-    if (n == 0) return "";
+    if (n == 0) return c->prompt.buf + c->prompt.len; /* "" */
     while (n > 0 && call[n - 1] == '\n') n--;
     call[n] = '\0';
     return call;
+}
+
+/* Length of the JSON object s starts with; 0 if it is incomplete. */
+static size_t object_len(const char *s) {
+    size_t i;
+    int    depth = 0, quoted = 0;
+    for (i = 0; s[i]; i++) {
+        if (quoted) {
+            if (s[i] == '\\' && s[i + 1]) i++;
+            else if (s[i] == '"')         quoted = 0;
+        } else if (s[i] == '"') quoted = 1;
+        else if (s[i] == '{')   depth++;
+        else if (s[i] == '}' && --depth == 0) return i + 1;
+    }
+    return 0;
+}
+
+/* The reply ended inside a call. */
+static int finish_open_call(cmol_chat_t *c, const char **text) {
+    char  *call = finish_call(c);
+    size_t n;
+    *text = call;
+    if (*call != '{') return *call ? CMOL_PIECE_TEXT : CMOL_PIECE_NONE;
+    n = object_len(call);
+    if (n) call[n] = '\0';
+    else if (c->end_token < 0) { *text = ""; return CMOL_PIECE_NONE; }
+    return CMOL_PIECE_CALL;
 }
 
 static void drop_call(cmol_chat_t *c) {
@@ -5974,7 +6108,7 @@ cmol_err_t cmol_chat_begin(cmol_chat_t *c, const cmol_gen_params_t *params) {
     }
 
     cmol_prompt_clear(&c->prompt);
-    cmol_split_init(&c->split, c->prompt.fmt);
+    start_split(c);
     c->n_left    = c->params.max_new_tokens;
     c->n_think   = 0;
     c->ended     = 0;
@@ -5989,7 +6123,7 @@ static cmol_err_t stop_thinking(cmol_chat_t *c) {
     err = cmol_begin(c->session, c->prompt.fmt->think_stop, &c->params);
     /* No room for the marker: the context ends in a moment. */
     if (err == CMOL_ERR_CTX_FULL) return CMOL_OK;
-    if (err == CMOL_OK) cmol_split_init(&c->split, c->prompt.fmt);
+    if (err == CMOL_OK) start_split(c);
     return err;
 }
 
@@ -6022,6 +6156,10 @@ int cmol_chat_step(cmol_chat_t *c, cmol_chat_piece_t *piece) {
         }
     }
     if (!kind && c->ended) {
+        if (c->call_len && !c->call_done) {
+            piece->kind = finish_open_call(c, &piece->text);
+            if (piece->kind) return CMOL_STEP_TOKEN;
+        }
         piece->token = c->end_token;
         return CMOL_STEP_DONE;
     }
@@ -6032,7 +6170,7 @@ int cmol_chat_step(cmol_chat_t *c, cmol_chat_piece_t *piece) {
         kind        = CMOL_PIECE_NONE;
         if (err != CMOL_OK) {
             drop_call(c);
-            cmol_split_init(&c->split, c->prompt.fmt);
+            start_split(c);
             c->ended = 1;
         }
     } else if (kind == CMOL_PIECE_CALL_END) {
@@ -6050,7 +6188,7 @@ cmol_err_t cmol_chat_rewind(cmol_chat_t *c, int pos) {
     drop_call(c);
     cmol_prompt_clear(&c->prompt);
     c->prompt.turn = TURN_NONE;
-    cmol_split_init(&c->split, c->prompt.fmt);
+    start_split(c);
     c->ended = 0;
     return CMOL_OK;
 }

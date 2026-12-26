@@ -385,6 +385,39 @@ static void test_smollm3_nope_default(void) {
     }
 }
 
+static void test_granite(void) {
+    SECTION("granite: per-layer KV heads, multipliers");
+    int i;
+    for (i = 0; i < 2; i++) {
+        bb_t b; bb_init(&b);
+        bb_u32(&b, 0x46554747u); bb_u32(&b, 3);
+        bb_u64(&b, 0); bb_u64(&b, 6);
+        bb_str(&b, "general.architecture"); bb_u32(&b, 8); bb_str(&b, "granite");
+        bb_str(&b, "granite.attention.head_count_kv");
+        bb_u32(&b, 9); bb_u32(&b, 5); bb_u64(&b, 3);
+        bb_u32(&b, 4); bb_u32(&b, 4); bb_u32(&b, i ? 0 : 4);
+        bb_str(&b, "granite.embedding_scale"); bb_u32(&b, 6); bb_f32(&b, 12.0f);
+        bb_str(&b, "granite.residual_scale");  bb_u32(&b, 6); bb_f32(&b, 0.25f);
+        bb_str(&b, "granite.attention.scale"); bb_u32(&b, 6); bb_f32(&b, 0.5f);
+        bb_str(&b, "granite.logit_scale");     bb_u32(&b, 6); bb_f32(&b, 4.0f);
+
+        cmol_hparams_t hp, peek; cmol_tokenizer_t tok;
+        cmol_tensor_t *tensors; int n_tensors; size_t n;
+        cmol_mmap_t map = { b.buf, b.len };
+        cmol_err_t e = parse_bytes(b.buf, b.len, &hp, &tok, &tensors, &n_tensors);
+        cmol_err_t p = cmol_gguf_peek(&map, &peek, &n);
+        if (i == 0) {
+            CHECK(e == CMOL_OK && hp.n_kv_heads == 4, "same KV heads in every layer");
+            CHECK(p == CMOL_OK && peek.n_kv_heads == 4, "peek agrees");
+            CHECK(hp.embd_scale == 12.0f && hp.residual_scale == 0.25f &&
+                  hp.attn_scale == 0.5f && hp.logit_scale == 4.0f, "multipliers");
+        } else {
+            CHECK(p == CMOL_ERR_UNSUPPORTED, "different KV heads per layer rejected");
+        }
+        bb_free(&b);
+    }
+}
+
 static cmol_err_t check_with(const char *arch, const char *tensor,
                              cmol_dtype_t dtype, int rope_dim, int scaling) {
     cmol_hparams_t hp; cmol_tensor_t t;
@@ -559,6 +592,7 @@ int main(void) {
     test_arch_prefix();
     test_default_arch();
     test_smollm3_nope_default();
+    test_granite();
     test_check_supported();
     test_yarn_detection();
 

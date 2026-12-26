@@ -88,6 +88,10 @@ typedef struct {
     int     rope_split;            /* RoPE pairs (i, i+d_head/2) instead of
                                     * (2i, 2i+1); implied by the arch     */
 
+    /* Granite's fixed multipliers; 0 = not used.  attn_scale replaces
+     * 1/sqrt(d_head), logits are divided by logit_scale.                 */
+    float   embd_scale, residual_scale, attn_scale, logit_scale;
+
     /* Metadata sizes from cmol_gguf_peek(), used to size the arena.      */
     int     n_vocab_entries;
     int     n_merge_entries;

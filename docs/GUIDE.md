@@ -20,6 +20,7 @@ How to hold a conversation with a small model, give it tools, and control how it
 make release shared
 make fetch-smol2-135m    # ~90 MB, chat only
 make fetch-qwen3-0.6b    # ~480 MB, tools and thinking
+make fetch-qwen3-1.7b    # ~1.3 GB, the same but better at choosing tools
 ```
 
 Compile a program against the static library:
@@ -35,9 +36,10 @@ Which model for what:
 | Model | Chat | Tools | Thinking |
 |-------|------|-------|----------|
 | SmolLM2-135M | yes, simple | no | no |
-| Qwen3-0.6B | yes | yes | yes |
+| Qwen3-0.6B, 1.7B | yes | yes | yes |
+| Granite 4.0 350M | yes | yes, but often the wrong one | no |
 
-These two are tested with the chat module. Other models that use the same markers may work.
+These are tested with the chat module. Other models that use the same markers may work.
 
 ## Which level do I need?
 
@@ -141,6 +143,7 @@ do {
 - **Check every call.** Small models invent tools, items and numbers, and the JSON can be malformed. Return an error as the result, such as `{"error": "unknown item"}`, and the model can react to it.
 - **A valid call can still be a wrong one.** In one of our runs the miller sold all his flour to a customer who had only asked whether he had any. Before a tool does something that matters, such as taking money, have your program ask the player.
 - A result makes `cmol_chat_pending` true: the model has to read it before it can answer. Limit the rounds, because a model can go on calling.
+- Small models sometimes forget a marker around a call. When the chat has tools, libcmol also accepts a reply that starts with `{"name":`, and a call that is never closed.
 - One reply can contain several calls. Queue one result for each, in order.
 - For a slow tool, finish the reply, do something else, and queue the result when it is ready.
 - Set `params.repeat_penalty = 1.0f`. The default penalises names and punctuation that a call has to repeat.

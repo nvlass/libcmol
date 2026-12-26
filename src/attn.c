@@ -145,7 +145,8 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     }
 
     /* ── 5. GQA scaled dot-product attention ────────────────────────── */
-    float scale  = 1.0f / sqrtf((float)d_head);
+    float scale  = hp->attn_scale != 0.0f ? hp->attn_scale
+                                          : 1.0f / sqrtf((float)d_head);
     int   seqlen = pos + 1;   /* positions 0 .. pos inclusive */
     int   stride = n_kv_heads * d_head;
     int   h;

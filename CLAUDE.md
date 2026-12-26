@@ -19,6 +19,8 @@ make fetch-smol2-360m        # ~230 MB Q4_K_M
 make fetch-smol2-1.7b        # ~1.1 GB Q4_K_M
 make fetch-smol3-3b          # ~1.9 GB Q4_K_M  (NoPE)
 make fetch-qwen3-0.6b        # ~480 MB Q4_K_M  (thinking + tool calls)
+make fetch-qwen3-1.7b        # ~1.3 GB Q4_K_M  (best at choosing tools)
+make fetch-granite4-350m     # ~240 MB Q4_K_M  (tool calls, weak at choosing)
 make fetch-smol2-1.7b QUANT=Q8_0   # override quantisation level
 
 # Run live GGUF integration tests
@@ -117,6 +119,13 @@ Each kernel uses `__attribute__((target(...)))` — no global `-march` required 
 - **Head size**: from `attention.key_length`; not `d_model / n_heads`
 - **QK-norm**: same code path as described above
 
+### Granite 4.0 Features
+
+- **Multipliers**: `embd_scale`, `residual_scale`, `attn_scale` (replaces `1/sqrt(d_head)`),
+  `logit_scale` (divides); 0 = absent
+- **KV heads**: `head_count_kv` is an array, one per layer. `read_uniform()` accepts it only if all
+  layers agree; the hybrid ("H") models differ and are rejected, as are their Mamba tensors
+
 ### Tokenizer
 
 `tokenizer.ggml.pre` selects a word-splitting rule (`CMOL_PRE_*`, `pretok_len()`), checked
@@ -171,6 +180,8 @@ Generation: `cmol_generate()` is a loop over `cmol_begin()` + `cmol_step()`; sta
 - Formats are data (`cmol_chat_format_t`). Check a new one against the `tokenizer.chat_template` in the GGUF
 - Models may spell markers with ordinary tokens (`<`, `tool`, `_call`, `>`): match text, not token ids
 - A tool call is collected at the end of the prompt buffer (`prompt.cap` shrinks) so results can be queued meanwhile
+- Models also forget markers: `<tool>` for `<tool_call>` (`call_slip`), a bare `{"name":`
+  (`call_bare`, only when the chat has tools), or no closing marker (`finish_open_call()`)
 - The repeat penalty skips special tokens, or tool-call markers get spelled out
 - Live tests need prompts with a clear winner: near ties flip between builds (rounding, int8 activations)
 - User docs: `docs/GUIDE.md`; run its code blocks after changing the API
