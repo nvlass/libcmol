@@ -23,6 +23,9 @@ make fetch-qwen3-1.7b        # ~1.3 GB Q4_K_M  (best at choosing tools)
 make fetch-granite4-350m     # ~240 MB Q4_K_M  (tool calls, weak at choosing)
 make fetch-smol2-1.7b QUANT=Q8_0   # override quantisation level
 
+# Does a model pick the right tool?  (needs `make shared`)
+python3 eval/run.py models/Qwen_Qwen3-0.6B-Q4_K_M.gguf --suite eval/home-explained.json --think 0 60
+
 # Run live GGUF integration tests
 CMOL_TEST_GGUF=models/SmolLM2-135M-Instruct-Q4_K_M.gguf make test
 ```

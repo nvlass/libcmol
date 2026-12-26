@@ -305,7 +305,7 @@ int main(int argc, char **argv) {
 
 ## Python and other languages
 
-`make shared` builds a library that any language with a C interface can load. There are no callbacks to deal with. Level 1 from Python, with nothing to install:
+`make shared` builds a library that any language with a C interface can load. There are no callbacks to deal with. For Python there is a small ready-made module, [`bindings/python/cmol.py`](../bindings/python/cmol.py). This is what it does inside, with nothing to install:
 
 ```python
 import ctypes as C, sys
