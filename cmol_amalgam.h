@@ -78,12 +78,13 @@ typedef enum {
     CMOL_OK              =  0, /* success                                  */
     CMOL_ERR_OOM         = -1, /* arena or system out of memory            */
     CMOL_ERR_IO          = -2, /* file open / mmap failed                  */
-    CMOL_ERR_INVALID     = -3, /* malformed or corrupt GGUF                */
+    CMOL_ERR_INVALID     = -3, /* malformed or corrupt file                */
     CMOL_ERR_UNSUPPORTED = -4, /* unsupported quant type or architecture   */
     CMOL_ERR_NO_SESSION  = -5, /* session pool exhausted — retry later     */
     CMOL_ERR_ARGS        = -6, /* NULL or out-of-range argument            */
     CMOL_ERR_CTX_FULL    = -7, /* KV cache full — call cmol_session_reset  */
     CMOL_ERR_TRUNC       = -8, /* output buffer too small (encode)         */
+    CMOL_ERR_MISMATCH    = -9, /* saved by another model or version        */
 } cmol_err_t;
 
 /* =========================================================================
@@ -259,6 +260,46 @@ void cmol_session_reset(cmol_session_t *s);
  */
 int        cmol_session_pos(const cmol_session_t *s);
 cmol_err_t cmol_session_rewind(cmol_session_t *s, int pos);
+
+/*
+ * cmol_session_save / cmol_session_load — keep what a session has read, so
+ * that it needn't be read again after a restart.
+ *
+ * A loaded session continues exactly like the saved one, including a reply that
+ * was cut short.  Its context size may differ, if the tokens fit.  Loading
+ * replaces what the session held, and doesn't restore cmol_gen_params_t: these
+ * are passed to cmol_begin as usual.
+ *
+ * Data goes through a function of yours, in pieces, in order; nothing is
+ * buffered.  It handles all n bytes and returns 0, or non-zero on failure.  You
+ * can write data of your own before or after ours.
+ *
+ * Size: 8 * n_layers * n_kv_heads * d_head bytes per token (46 KB for
+ * SmolLM2-135M, 229 KB for Qwen3-0.6B), plus 32.
+ *
+ * save returns CMOL_ERR_ARGS while a prompt is still being read.
+ * load returns, with the session left empty:
+ *   CMOL_ERR_MISMATCH  another model, or an incompatible libcmol version
+ *   CMOL_ERR_INVALID   not a saved session, or damaged
+ *   CMOL_ERR_CTX_FULL  more tokens than this session can hold
+ *   CMOL_ERR_IO        your function failed, e.g. at the end of the file
+ *
+ * The checksum finds damage, not tampering: load only files you trust.
+ */
+typedef int (*cmol_write_fn_t)(void *ud, const void *data, size_t n);
+typedef int (*cmol_read_fn_t) (void *ud, void *data, size_t n);
+
+cmol_err_t cmol_session_save(const cmol_session_t *s, cmol_write_fn_t write, void *ud);
+cmol_err_t cmol_session_load(cmol_session_t *s, cmol_read_fn_t read, void *ud);
+
+/* The same with a file name.  An existing file is overwritten; if saving fails,
+ * what is left of it is of no use.  CMOL_ERR_UNSUPPORTED with CMOL_NO_FILES. */
+cmol_err_t cmol_session_save_file(const cmol_session_t *s, const char *path);
+cmol_err_t cmol_session_load_file(cmol_session_t *s, const char *path);
+
+/* A cmol_write_fn_t and cmol_read_fn_t for a FILE *, passed as `ud`. */
+int cmol_file_write(void *file, const void *data, size_t n);
+int cmol_file_read (void *file, void *data, size_t n);
 
 /* =========================================================================
  * Inference
@@ -662,6 +703,20 @@ int cmol_chat_step(cmol_chat_t *c, cmol_chat_piece_t *piece);
  * character description once, then rewind to it for each new visitor.
  */
 cmol_err_t cmol_chat_rewind(cmol_chat_t *c, int pos);
+
+/*
+ * cmol_session_save / _load for a conversation: also remembers whose turn it is
+ * and whether there are tools.  Load into a chat set up with cmol_chat_init and
+ * the same format; anything queued is dropped.  Not saved: the format, the
+ * thinking limit, unread messages.
+ *
+ * Same errors as the session functions.  save returns CMOL_ERR_ARGS if messages
+ * are queued: read them first, with max_new_tokens = 0 if need be.
+ */
+cmol_err_t cmol_chat_save(const cmol_chat_t *c, cmol_write_fn_t write, void *ud);
+cmol_err_t cmol_chat_load(cmol_chat_t *c, cmol_read_fn_t read, void *ud);
+cmol_err_t cmol_chat_save_file(const cmol_chat_t *c, const char *path);
+cmol_err_t cmol_chat_load_file(cmol_chat_t *c, const char *path);
 
 /* sizeof(cmol_chat_t), for languages that can't read this header. */
 size_t cmol_chat_sizeof(void);
@@ -5183,12 +5238,13 @@ const char *cmol_strerror(cmol_err_t err) {
         case CMOL_OK:              return "success";
         case CMOL_ERR_OOM:         return "out of memory";
         case CMOL_ERR_IO:          return "I/O error";
-        case CMOL_ERR_INVALID:     return "invalid or corrupt GGUF file";
+        case CMOL_ERR_INVALID:     return "invalid or corrupt file";
         case CMOL_ERR_UNSUPPORTED: return "unsupported quantisation type or architecture";
         case CMOL_ERR_NO_SESSION:  return "session pool exhausted — retry later";
         case CMOL_ERR_ARGS:        return "invalid argument (NULL or out of range)";
         case CMOL_ERR_CTX_FULL:    return "KV cache full — call cmol_session_reset()";
         case CMOL_ERR_TRUNC:       return "output buffer too small (result truncated)";
+        case CMOL_ERR_MISMATCH:    return "saved by a different model or libcmol version";
         default:                   return "unknown error";
     }
 }
@@ -5706,6 +5762,200 @@ cmol_err_t cmol_generate(cmol_session_t          *s,
     }
 }
 
+/* ===== src/save.c ===== */
+/*
+ * save.c — saved sessions
+ * Included by src/cmol.c (unity build); do not compile standalone.
+ *
+ * Format, all in the machine's byte order (a file from the other order fails
+ * the magic check):
+ *   save_header_t
+ *   K, then V: for each layer, n_tokens * n_kv_heads * d_head floats
+ *   uint64_t checksum of everything before it
+ *
+ * Raise SAVE_VERSION when the format changes, and also when the forward pass
+ * starts to compute different keys or values: old files would then be wrong.
+ */
+
+
+#include <stdio.h>
+#include <string.h>
+
+#define SAVE_MAGIC   0x534D4343u /* "CCMS" */
+#define SAVE_VERSION 1u
+
+typedef struct {
+    uint32_t magic, version;
+    uint64_t model;       /* model_fingerprint() */
+    int32_t  n_tokens;
+    int32_t  pending;     /* cmol_gen_t.pending  */
+} save_header_t;
+
+#define HASH_START 0xCBF29CE484222325u
+
+/* FNV-1a over 32-bit words, for speed.  n must be a multiple of 4. */
+static uint64_t hash_words(uint64_t h, const void *data, size_t n) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t w;
+    for (; n >= 4; n -= 4, p += 4) {
+        memcpy(&w, p, 4);
+        h = (h ^ w) * 0x100000001B3u;
+        h ^= h >> 32; /* let high bits reach the low ones */
+    }
+    return h;
+}
+
+/* Tells models apart without reading gigabytes: the file size, the start of
+ * the metadata and two samples of every tensor.  Fine-tuned variants differ in
+ * their weights only. */
+static uint64_t model_fingerprint(const cmol_model_t *m) {
+    const uint8_t *file = (const uint8_t *)m->mmap.data;
+    uint64_t size = m->mmap.size, h = hash_words(HASH_START, &size, sizeof size);
+    int      i;
+    h = hash_words(h, file, size < 4096 ? (size_t)size & ~(size_t)3 : 4096);
+    for (i = 0; i < m->n_tensors; i++) {
+        const cmol_tensor_t *t = &m->tensors[i];
+        const uint8_t       *p = (const uint8_t *)t->data;
+        size_t half = t->n_bytes / 2 & ~(size_t)3;
+        size_t n    = half < 64 ? half : 64;
+        h = hash_words(h, p, n);
+        h = hash_words(h, p + half, n);
+    }
+    return h;
+}
+
+/* The part of layer `l` of k or v that holds n tokens. */
+static float *kv_part(const cmol_session_t *s, float *kv, int l, int n, size_t *bytes) {
+    const cmol_hparams_t *hp = &s->model->hparams;
+    size_t row = (size_t)(hp->n_kv_heads * hp->d_head);
+    *bytes = (size_t)n * row * sizeof(float);
+    return kv + (size_t)l * (size_t)s->kvcache.max_tokens * row;
+}
+
+static int reading_prompt(const cmol_session_t *s) {
+    return s->gen.active && s->gen.i_prompt < s->gen.n_prompt;
+}
+
+cmol_err_t cmol_session_save(const cmol_session_t *s, cmol_write_fn_t write, void *ud) {
+    save_header_t h;
+    uint64_t      sum;
+    int           half, l;
+
+    if (!s || !write || reading_prompt(s)) return CMOL_ERR_ARGS;
+
+    memset(&h, 0, sizeof h);
+    h.magic    = SAVE_MAGIC;
+    h.version  = SAVE_VERSION;
+    h.model    = model_fingerprint(s->model);
+    h.n_tokens = s->kvcache.n_tokens;
+    h.pending  = s->gen.pending;
+    sum = hash_words(HASH_START, &h, sizeof h);
+    if (write(ud, &h, sizeof h) != 0) return CMOL_ERR_IO;
+
+    for (half = 0; half < 2 && h.n_tokens > 0; half++) {
+        for (l = 0; l < s->model->hparams.n_layers; l++) {
+            size_t n;
+            float *p = kv_part(s, half ? s->kvcache.v : s->kvcache.k, l, h.n_tokens, &n);
+            sum = hash_words(sum, p, n);
+            if (write(ud, p, n) != 0) return CMOL_ERR_IO;
+        }
+    }
+    return write(ud, &sum, sizeof sum) == 0 ? CMOL_OK : CMOL_ERR_IO;
+}
+
+cmol_err_t cmol_session_load(cmol_session_t *s, cmol_read_fn_t read, void *ud) {
+    save_header_t h;
+    uint64_t      sum, want;
+    int           half, l;
+
+    if (!s || !read) return CMOL_ERR_ARGS;
+    cmol_session_reset(s);
+
+    if (read(ud, &h, sizeof h) != 0)  return CMOL_ERR_IO;
+    if (h.magic != SAVE_MAGIC)        return CMOL_ERR_INVALID;
+    if (h.version != SAVE_VERSION || h.model != model_fingerprint(s->model))
+        return CMOL_ERR_MISMATCH;
+    if (h.n_tokens < 0 || h.pending < -1 || h.pending >= s->model->hparams.vocab_size)
+        return CMOL_ERR_INVALID;
+    if (h.n_tokens > s->kvcache.max_tokens) return CMOL_ERR_CTX_FULL;
+
+    sum = hash_words(HASH_START, &h, sizeof h);
+    for (half = 0; half < 2 && h.n_tokens > 0; half++) {
+        for (l = 0; l < s->model->hparams.n_layers; l++) {
+            size_t n;
+            float *p = kv_part(s, half ? s->kvcache.v : s->kvcache.k, l, h.n_tokens, &n);
+            if (read(ud, p, n) != 0) return CMOL_ERR_IO;
+            sum = hash_words(sum, p, n);
+        }
+    }
+    if (read(ud, &want, sizeof want) != 0) return CMOL_ERR_IO;
+    if (want != sum) return CMOL_ERR_INVALID;
+
+    s->kvcache.n_tokens = h.n_tokens;
+    s->gen.pending      = h.pending;
+    return CMOL_OK;
+}
+
+/* =========================================================================
+ * Files
+ * ====================================================================== */
+
+#ifndef CMOL_NO_FILES
+
+int cmol_file_write(void *file, const void *data, size_t n) {
+    return fwrite(data, 1, n, (FILE *)file) == n ? 0 : 1;
+}
+
+int cmol_file_read(void *file, void *data, size_t n) {
+    return fread(data, 1, n, (FILE *)file) == n ? 0 : 1;
+}
+
+cmol_err_t cmol_session_save_file(const cmol_session_t *s, const char *path) {
+    FILE      *f;
+    cmol_err_t err;
+    if (!s || !path || reading_prompt(s)) return CMOL_ERR_ARGS;
+    f = fopen(path, "wb");
+    if (!f) return CMOL_ERR_IO;
+    err = cmol_session_save(s, cmol_file_write, f);
+    if (fclose(f) != 0 && err == CMOL_OK) err = CMOL_ERR_IO;
+    return err;
+}
+
+cmol_err_t cmol_session_load_file(cmol_session_t *s, const char *path) {
+    FILE      *f;
+    cmol_err_t err;
+    if (!s || !path) return CMOL_ERR_ARGS;
+    f = fopen(path, "rb");
+    if (!f) { cmol_session_reset(s); return CMOL_ERR_IO; }
+    err = cmol_session_load(s, cmol_file_read, f);
+    fclose(f);
+    return err;
+}
+
+#else
+
+int cmol_file_write(void *file, const void *data, size_t n) {
+    (void)file; (void)data; (void)n;
+    return 1;
+}
+
+int cmol_file_read(void *file, void *data, size_t n) {
+    (void)file; (void)data; (void)n;
+    return 1;
+}
+
+cmol_err_t cmol_session_save_file(const cmol_session_t *s, const char *path) {
+    (void)s; (void)path;
+    return CMOL_ERR_UNSUPPORTED;
+}
+
+cmol_err_t cmol_session_load_file(cmol_session_t *s, const char *path) {
+    (void)s; (void)path;
+    return CMOL_ERR_UNSUPPORTED;
+}
+
+#endif
+
 /* ===== src/chat.c ===== */
 #ifndef CMOL_NO_CHAT
 /*
@@ -5716,6 +5966,9 @@ cmol_err_t cmol_generate(cmol_session_t          *s,
  */
 
 #include <stddef.h>
+#ifndef CMOL_NO_FILES
+#  include <stdio.h>
+#endif
 #include <string.h>
 
 #define CHATML_TURNS                 \
@@ -6286,16 +6539,100 @@ int cmol_chat_step(cmol_chat_t *c, cmol_chat_piece_t *piece) {
     return err == CMOL_OK ? CMOL_STEP_TOKEN : (int)err;
 }
 
-cmol_err_t cmol_chat_rewind(cmol_chat_t *c, int pos) {
-    cmol_err_t err = cmol_session_rewind(c->session, pos);
-    if (err != CMOL_OK) return err;
+/* Forget everything but the session: messages, call and output in progress. */
+static void restart(cmol_chat_t *c, int turn) {
     drop_call(c);
     cmol_prompt_clear(&c->prompt);
-    c->prompt.turn = TURN_NONE;
+    c->prompt.turn = turn;
     start_split(c);
     c->ended = 0;
+}
+
+cmol_err_t cmol_chat_rewind(cmol_chat_t *c, int pos) {
+    cmol_err_t err = cmol_session_rewind(c->session, pos);
+    if (err == CMOL_OK) restart(c, TURN_NONE);
+    return err;
+}
+
+/* =========================================================================
+ * Saved conversations: five words, then the session
+ * ====================================================================== */
+
+#define CHAT_SAVE_MAGIC   0x54484343u /* "CCHT" */
+#define CHAT_SAVE_VERSION 1u
+
+cmol_err_t cmol_chat_save(const cmol_chat_t *c, cmol_write_fn_t write, void *ud) {
+    uint32_t h[5] = { CHAT_SAVE_MAGIC, CHAT_SAVE_VERSION, 0, 0, 0 };
+    if (!c || !write || cmol_chat_pending(c)) return CMOL_ERR_ARGS;
+    h[2] = (uint32_t)c->prompt.turn;
+    h[3] = (uint32_t)c->has_tools;
+    h[4] = ~(h[2] << 1 | h[3]);
+    if (write(ud, h, sizeof h) != 0) return CMOL_ERR_IO;
+    return cmol_session_save(c->session, write, ud);
+}
+
+static void forget(cmol_chat_t *c) {
+    c->has_tools = 0;
+    restart(c, TURN_NONE);
+    cmol_session_reset(c->session);
+}
+
+cmol_err_t cmol_chat_load(cmol_chat_t *c, cmol_read_fn_t read, void *ud) {
+    uint32_t   h[5];
+    cmol_err_t err;
+    if (!c || !read) return CMOL_ERR_ARGS;
+    forget(c);
+
+    if (read(ud, h, sizeof h) != 0) return CMOL_ERR_IO;
+    if (h[0] != CHAT_SAVE_MAGIC)    return CMOL_ERR_INVALID;
+    if (h[1] != CHAT_SAVE_VERSION)  return CMOL_ERR_MISMATCH;
+    if (h[2] > TURN_RESULTS || h[3] > 1 || h[4] != ~(h[2] << 1 | h[3]))
+        return CMOL_ERR_INVALID;
+    err = cmol_session_load(c->session, read, ud);
+    if (err != CMOL_OK) return err;
+
+    c->has_tools = (int)h[3];
+    restart(c, (int)h[2]);
     return CMOL_OK;
 }
+
+#ifndef CMOL_NO_FILES
+
+cmol_err_t cmol_chat_save_file(const cmol_chat_t *c, const char *path) {
+    FILE      *f;
+    cmol_err_t err;
+    if (!c || !path || cmol_chat_pending(c)) return CMOL_ERR_ARGS;
+    f = fopen(path, "wb");
+    if (!f) return CMOL_ERR_IO;
+    err = cmol_chat_save(c, cmol_file_write, f);
+    if (fclose(f) != 0 && err == CMOL_OK) err = CMOL_ERR_IO;
+    return err;
+}
+
+cmol_err_t cmol_chat_load_file(cmol_chat_t *c, const char *path) {
+    FILE      *f;
+    cmol_err_t err;
+    if (!c || !path) return CMOL_ERR_ARGS;
+    f = fopen(path, "rb");
+    if (!f) { forget(c); return CMOL_ERR_IO; }
+    err = cmol_chat_load(c, cmol_file_read, f);
+    fclose(f);
+    return err;
+}
+
+#else
+
+cmol_err_t cmol_chat_save_file(const cmol_chat_t *c, const char *path) {
+    (void)c; (void)path;
+    return CMOL_ERR_UNSUPPORTED;
+}
+
+cmol_err_t cmol_chat_load_file(cmol_chat_t *c, const char *path) {
+    (void)c; (void)path;
+    return CMOL_ERR_UNSUPPORTED;
+}
+
+#endif
 #endif /* CMOL_NO_CHAT */
 
 #endif /* CMOL_IMPLEMENTATION */

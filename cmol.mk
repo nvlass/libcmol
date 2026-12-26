@@ -9,8 +9,9 @@
 # Switches (set before including, or on the command line):
 #   CMOL_PLATFORM  posix  everything below on (default)
 #                  none   everything below off: bare metal, WASM
-#   CMOL_FILES   1/0  cmol_load() from a path (mmap).  Off: it returns
-#                     CMOL_ERR_UNSUPPORTED; use cmol_load_buffer()
+#   CMOL_FILES   1/0  cmol_load() from a path (mmap), sessions saved by path.
+#                     Off: these return CMOL_ERR_UNSUPPORTED; use
+#                     cmol_load_buffer(), cmol_session_save()
 #   CMOL_THREADS 1/0  lock the session pool with a pthread mutex.  Off: call
 #                     libcmol from one thread at a time
 #   CMOL_CLOCK   1/0  time() for seed = 0.  Off: pass your own random seed, or

@@ -242,6 +242,20 @@ int cmol_chat_step(cmol_chat_t *c, cmol_chat_piece_t *piece);
  */
 cmol_err_t cmol_chat_rewind(cmol_chat_t *c, int pos);
 
+/*
+ * cmol_session_save / _load for a conversation: also remembers whose turn it is
+ * and whether there are tools.  Load into a chat set up with cmol_chat_init and
+ * the same format; anything queued is dropped.  Not saved: the format, the
+ * thinking limit, unread messages.
+ *
+ * Same errors as the session functions.  save returns CMOL_ERR_ARGS if messages
+ * are queued: read them first, with max_new_tokens = 0 if need be.
+ */
+cmol_err_t cmol_chat_save(const cmol_chat_t *c, cmol_write_fn_t write, void *ud);
+cmol_err_t cmol_chat_load(cmol_chat_t *c, cmol_read_fn_t read, void *ud);
+cmol_err_t cmol_chat_save_file(const cmol_chat_t *c, const char *path);
+cmol_err_t cmol_chat_load_file(cmol_chat_t *c, const char *path);
+
 /* sizeof(cmol_chat_t), for languages that can't read this header. */
 size_t cmol_chat_sizeof(void);
 

@@ -4,10 +4,12 @@ How to hold a conversation with a small model, give it tools, and control how it
 
 - [Setup](#setup)
 - [Which level do I need?](#which-level-do-i-need)
+- [What libcmol does, and what is up to you](#what-libcmol-does-and-what-is-up-to-you)
 - [Level 1: conversations](#level-1-conversations)
 - [Tools](#tools)
 - [Thinking](#thinking)
 - [Rewinding: one character, many visitors](#rewinding-one-character-many-visitors)
+- [Saving: skip the reading after a restart](#saving-skip-the-reading-after-a-restart)
 - [Level 2: only the parts you want](#level-2-only-the-parts-you-want)
 - [Level 3: tokens in, tokens out](#level-3-tokens-in-tokens-out)
 - [Changing the prompt wording](#changing-the-prompt-wording)
@@ -53,6 +55,20 @@ These are tested with the chat module. Other models that use the same markers ma
 Start with level 1. The levels are layers over the same session, and level 1 reports each token as well as its text, so you can watch the raw stream without leaving it.
 
 Levels 1 and 2 are in `cmol_chat.h`, which uses only the public functions of `cmol.h`. If it doesn't do what you need, copy `src/chat.c` and change it.
+
+## What libcmol does, and what is up to you
+
+libcmol runs a model and speaks its chat format. It doesn't act on anything.
+
+| | libcmol | Your program |
+|---|---------|--------------|
+| Tools | describes them to the model, returns each call as text | checks the call, asks the user if it matters, runs it, sends the result |
+| Conversation | remembers what was read | decides what to keep when the context is full |
+| Saved sessions | writes and reads the state, refuses files that don't fit | file names, when to save, when a file is out of date |
+| Time | one step per call | the loop, threads, when to stop |
+| Text | keeps user text from posing as markers | everything else about safety and content |
+
+A model's tool call is a suggestion. Small models pick wrong tools and act when nobody asked, so check the name and arguments against what you allow.
 
 ## Level 1: conversations
 
@@ -202,6 +218,62 @@ This is also the way out of a full context: rewind, then queue a short summary o
 
 Characters who talk at the same time need a session each (`cfg.max_sessions`). Sessions share the weights but have their own memory; `cmol_arena_estimate` tells you how much a configuration needs.
 
+## Saving: skip the reading after a restart
+
+Rewinding works while the program runs. To keep what was read after it ends, save it to a file:
+
+```c fragment
+int start;
+if (cmol_chat_load_file(&chat, "miller.cmol") != CMOL_OK) {
+    params.max_new_tokens = 0;                /* only read */
+    cmol_chat_system(&chat, persona, tools);
+    cmol_chat_begin(&chat, &params);
+    while ((r = cmol_chat_step(&chat, &piece)) > 0) {}
+    cmol_chat_save_file(&chat, "miller.cmol");
+}
+start = cmol_session_pos(s);                  /* for cmol_chat_rewind, as before */
+```
+
+Reading a system prompt with 6 explained tools (about 750 tokens) and loading it from a file, on one core of an Apple M1:
+
+| Model | Read | Load | File |
+|-------|------|------|------|
+| Granite 4.0 350M | 7.7 s | 0.03 s | 45 MB |
+| Qwen3-0.6B | 15 s | 0.13 s | 172 MB |
+| Qwen3-1.7B | 34 s | 0.14 s | 172 MB |
+
+Which function when:
+
+| You want to | Use | Cost |
+|-------------|-----|------|
+| go back to an earlier point | `cmol_chat_rewind` | instant |
+| forget everything | `cmol_session_reset`, then `cmol_chat_init` | instant |
+| continue after a restart, or keep many conversations with few sessions | `cmol_chat_save_file`, `cmol_chat_load_file` | copying the file |
+| continue with another model | save the messages yourself and read them again | reading |
+
+**The file doesn't know your prompt.** If you change the persona or the tools, an old file still loads, and the model goes on using the old text. Put something that changes with the text in the file name, such as a hash of `persona` and `tools`.
+
+What to expect:
+
+- A loaded conversation continues exactly like the saved one, even in the middle of a reply. A tool call that was only half received is lost.
+- Queued messages aren't saved: `cmol_chat_save` returns `CMOL_ERR_ARGS` until they have been read. The format, the thinking limit and `params` aren't saved either; set them up as you did before.
+- The file only fits the model it was saved with. Another model or quantisation gives `CMOL_ERR_MISMATCH`, a damaged file `CMOL_ERR_INVALID`, a missing or incomplete one `CMOL_ERR_IO`. In each case the chat is empty, so you can read the prompt as if there had been no file.
+- `max_ctx` may differ, as long as the tokens fit.
+- Files grow with the conversation, not with `max_ctx`: per token 46 KB for SmolLM2-135M, 57 KB for Granite 350M, 229 KB for both Qwen3 models.
+- If the power may fail while saving, save under another name and `rename()` it afterwards.
+- Load only files you trust. The checksum finds damage, not tampering.
+
+Without a file system, pass a function that takes the data in pieces, for flash memory or a network:
+
+```c fragment
+static int to_flash(void *ud, const void *data, size_t n) {
+    return flash_append(ud, data, n) ? 0 : 1;     /* 0 = all n bytes written */
+}
+cmol_chat_save(&chat, to_flash, &partition);
+```
+
+At level 3, `cmol_session_save` and `cmol_session_load` do the same for a bare session. Their files and those of a chat can't be mixed up.
+
 ## Level 2: only the parts you want
 
 **Write prompts with libcmol, label the output with libcmol, run the loop yourself.** This program puts the first thought in the character's head:
@@ -308,7 +380,7 @@ int main(int argc, char **argv) {
 
 The system prompt and the tool descriptions are arguments: change them freely. The text the library puts around them, such as "You may call one or more functions...", and the markers are in a `cmol_chat_format_t`. To change some of it, copy the model's format and pass the copy:
 
-```c
+```c fragment
 cmol_chat_format_t fmt = *cmol_chat_detect(model);   /* NULL if unknown: check */
 fmt.tools_open = "# Tools\n\nThese control the user's house.\n<tools>\n";
 cmol_chat_init(&chat, model, session, &fmt, buf, sizeof buf);
@@ -316,7 +388,7 @@ cmol_chat_init(&chat, model, session, &fmt, buf, sizeof buf);
 
 From Python:
 
-```python
+```python fragment
 print(model.format_text("tools_open"))   # the model's own wording
 chat = model.chat("You run my house.", tools=tools,
                   format={"tools_open": "# Tools\n\nThese control the user's house.\n<tools>\n"})
@@ -395,6 +467,19 @@ lib.cmol_session_release(session)
 lib.cmol_free(model)
 ```
 
+With `cmol.py`, saving looks like this:
+
+```python fragment
+chat = model.chat(think_limit=0)
+try:
+    start = chat.load("house.cmol")
+except cmol.CmolError:
+    chat.close()
+    chat = model.chat(system, tools, think_limit=0)
+    start = chat.mark()
+    chat.save("house.cmol")
+```
+
 For raw streams, bind `cmol_begin`, `cmol_step` and `cmol_decode_token` the same way and do the rest in your language.
 
 In a runtime with its own scheduler, such as an Erlang-style VM, make one `cmol_step` or `cmol_chat_step` the unit of work. A step can still take many milliseconds, so run it where blocking is allowed. One thread at a time may use a session; different sessions can run in parallel.
@@ -406,7 +491,7 @@ From another makefile, include `cmol.mk`, compile `$(CMOL_SRCS)` with `$(CMOL_CF
 | Setting | Single header | Leaves out |
 |---------|---------------|------------|
 | `CMOL_CHAT=0` | `CMOL_NO_CHAT` | `cmol_chat.h` |
-| `CMOL_FILES=0` | `CMOL_NO_FILES` | loading from a path |
+| `CMOL_FILES=0` | `CMOL_NO_FILES` | loading and saving by path |
 | `CMOL_THREADS=0` | `CMOL_NO_THREADS` | the session lock |
 | `CMOL_CLOCK=0` | `CMOL_NO_CLOCK` | random seeds; set `params.seed` yourself |
 | `CMOL_PLATFORM=none` | the last three | everything that needs an operating system |

@@ -26,12 +26,13 @@ const char *cmol_strerror(cmol_err_t err) {
         case CMOL_OK:              return "success";
         case CMOL_ERR_OOM:         return "out of memory";
         case CMOL_ERR_IO:          return "I/O error";
-        case CMOL_ERR_INVALID:     return "invalid or corrupt GGUF file";
+        case CMOL_ERR_INVALID:     return "invalid or corrupt file";
         case CMOL_ERR_UNSUPPORTED: return "unsupported quantisation type or architecture";
         case CMOL_ERR_NO_SESSION:  return "session pool exhausted — retry later";
         case CMOL_ERR_ARGS:        return "invalid argument (NULL or out of range)";
         case CMOL_ERR_CTX_FULL:    return "KV cache full — call cmol_session_reset()";
         case CMOL_ERR_TRUNC:       return "output buffer too small (result truncated)";
+        case CMOL_ERR_MISMATCH:    return "saved by a different model or libcmol version";
         default:                   return "unknown error";
     }
 }

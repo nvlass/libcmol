@@ -64,12 +64,13 @@ typedef enum {
     CMOL_OK              =  0, /* success                                  */
     CMOL_ERR_OOM         = -1, /* arena or system out of memory            */
     CMOL_ERR_IO          = -2, /* file open / mmap failed                  */
-    CMOL_ERR_INVALID     = -3, /* malformed or corrupt GGUF                */
+    CMOL_ERR_INVALID     = -3, /* malformed or corrupt file                */
     CMOL_ERR_UNSUPPORTED = -4, /* unsupported quant type or architecture   */
     CMOL_ERR_NO_SESSION  = -5, /* session pool exhausted — retry later     */
     CMOL_ERR_ARGS        = -6, /* NULL or out-of-range argument            */
     CMOL_ERR_CTX_FULL    = -7, /* KV cache full — call cmol_session_reset  */
     CMOL_ERR_TRUNC       = -8, /* output buffer too small (encode)         */
+    CMOL_ERR_MISMATCH    = -9, /* saved by another model or version        */
 } cmol_err_t;
 
 /* =========================================================================
@@ -245,6 +246,46 @@ void cmol_session_reset(cmol_session_t *s);
  */
 int        cmol_session_pos(const cmol_session_t *s);
 cmol_err_t cmol_session_rewind(cmol_session_t *s, int pos);
+
+/*
+ * cmol_session_save / cmol_session_load — keep what a session has read, so
+ * that it needn't be read again after a restart.
+ *
+ * A loaded session continues exactly like the saved one, including a reply that
+ * was cut short.  Its context size may differ, if the tokens fit.  Loading
+ * replaces what the session held, and doesn't restore cmol_gen_params_t: these
+ * are passed to cmol_begin as usual.
+ *
+ * Data goes through a function of yours, in pieces, in order; nothing is
+ * buffered.  It handles all n bytes and returns 0, or non-zero on failure.  You
+ * can write data of your own before or after ours.
+ *
+ * Size: 8 * n_layers * n_kv_heads * d_head bytes per token (46 KB for
+ * SmolLM2-135M, 229 KB for Qwen3-0.6B), plus 32.
+ *
+ * save returns CMOL_ERR_ARGS while a prompt is still being read.
+ * load returns, with the session left empty:
+ *   CMOL_ERR_MISMATCH  another model, or an incompatible libcmol version
+ *   CMOL_ERR_INVALID   not a saved session, or damaged
+ *   CMOL_ERR_CTX_FULL  more tokens than this session can hold
+ *   CMOL_ERR_IO        your function failed, e.g. at the end of the file
+ *
+ * The checksum finds damage, not tampering: load only files you trust.
+ */
+typedef int (*cmol_write_fn_t)(void *ud, const void *data, size_t n);
+typedef int (*cmol_read_fn_t) (void *ud, void *data, size_t n);
+
+cmol_err_t cmol_session_save(const cmol_session_t *s, cmol_write_fn_t write, void *ud);
+cmol_err_t cmol_session_load(cmol_session_t *s, cmol_read_fn_t read, void *ud);
+
+/* The same with a file name.  An existing file is overwritten; if saving fails,
+ * what is left of it is of no use.  CMOL_ERR_UNSUPPORTED with CMOL_NO_FILES. */
+cmol_err_t cmol_session_save_file(const cmol_session_t *s, const char *path);
+cmol_err_t cmol_session_load_file(cmol_session_t *s, const char *path);
+
+/* A cmol_write_fn_t and cmol_read_fn_t for a FILE *, passed as `ud`. */
+int cmol_file_write(void *file, const void *data, size_t n);
+int cmol_file_read (void *file, void *data, size_t n);
 
 /* =========================================================================
  * Inference
