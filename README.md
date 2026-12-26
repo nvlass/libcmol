@@ -74,6 +74,8 @@ make test      # build and run all tests
 make amalgamate # generate single-header cmol_amalgam.h
 ```
 
+To measure the speed on your machine: `make examples`, then `build/examples/bench model.gguf`. It takes a few minutes on a Raspberry Pi Zero.
+
 The fastest kernel for the CPU is picked automatically. When compiling the single header yourself on 32-bit Raspberry Pi OS, add `-march=native`: the compiler targets the original Pi by default, which leaves out NEON on newer boards.
 
 ## Embedding
