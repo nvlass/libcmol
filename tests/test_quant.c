@@ -392,7 +392,7 @@ static void test_edge_cases(void) {
  * ====================================================================== */
 
 #define IK_ROWS 3
-#define IK_MAXK 4352 /* 2 full 2048-value chunks + one 256-value block */
+#define IK_MAXK 16640 /* 2 full 8192-value chunks + one 256-value block */
 
 typedef void (*matmul_fn)(float *, const void *, const float *,
                           int, int, int, cmol_dtype_t);
@@ -430,7 +430,7 @@ static void test_int_kernels(void) {
         { CMOL_DTYPE_Q5_0,  32,  22, "Q5_0" }, { CMOL_DTYPE_Q8_0,  32,  34, "Q8_0" },
         { CMOL_DTYPE_Q4_K, 256, 144, "Q4_K" }, { CMOL_DTYPE_Q6_K, 256, 210, "Q6_K" },
     };
-    static const int ks[] = { 256, 768, 2048, IK_MAXK };
+    static const int ks[] = { 256, 768, 2048, 4352, IK_MAXK };
     static uint8_t   w[IK_ROWS * (IK_MAXK / 32) * 34];
     static float     x[IK_MAXK], row[IK_MAXK];
 
@@ -446,7 +446,7 @@ static void test_int_kernels(void) {
 
     for (t = 0; t < 4; t++) {
         int exact_ok = 1, bound_ok = 1, zero_ok = 1, same_ok = 1;
-        for (ki = 0; ki < 4; ki++) {
+        for (ki = 0; ki < (int)(sizeof ks / sizeof *ks); ki++) {
             int    k         = ks[ki];
             size_t row_bytes = (size_t)(k / types[t].bs) * types[t].bsz;
             ik_fill(w, (size_t)IK_ROWS * (size_t)(k / types[t].bs),

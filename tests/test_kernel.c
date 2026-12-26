@@ -41,7 +41,7 @@ int main(void) {
            attn_q ? (int)attn_q->dtype : -1);
 
     /* --- Dequantize embedding of token 1 ------------------------------- */
-    static float x[1024], xnorm[1024], q_neon[1024], q_scalar[1024];
+    static float x[4096], xnorm[4096], q_neon[4096], q_scalar[4096];
     size_t rb = ((size_t)d / 32u) * 34u;  /* Q8_0 row bytes */
     cmol_dequant_row((const uint8_t *)embd->data + 1u * rb, x, d, embd->dtype);
 

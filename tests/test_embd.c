@@ -61,7 +61,7 @@ int main(void) {
     int d = m->hparams.d_model;  /* 960 */
 
     /* --- Dequantize embedding of token 1 via our API ------------------- */
-    float embd1[1024];
+    float embd1[4096];
     {
         /* row_bytes for Q8_0: (d/32)*34 */
         size_t rb = ((size_t)d / 32) * 34u;
@@ -97,7 +97,7 @@ int main(void) {
     {
         cmol_tensor_t *lm = output_w ? output_w : embd;
         float logit_I = 0.0f, logit_Hello = 0.0f;
-        float row_buf[1024];
+        float row_buf[4096];
 
         /* token 57 */
         size_t rb = ((size_t)d / (size_t)(lm->dtype == 8 ? 32 : 32))
