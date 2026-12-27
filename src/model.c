@@ -7,7 +7,7 @@
  *   cmol_softmax     — numerically stable softmax
  *   cmol_swiglu      — SiLU(gate) * up  (SwiGLU activation)
  *   cmol_rope_apply  — rotary position encoding (LLaMA NORM style: adjacent pairs)
- *   cmol_model_forward — full N-layer transformer pass for one token
+ *   cmol_model_forward — full N-layer transformer pass
  *
  * Tensor naming convention (matches llama.cpp GGUF output):
  *   token_embd.weight          blk.{i}.attn_norm.weight
@@ -18,7 +18,8 @@
  *                              blk.{i}.attn_k_norm.weight (optional, SmolLM3)
  *                              blk.{i}.ffn_gate.weight / ffn_up / ffn_down
  *
- * Scratch layout, in order (floats; size in cmol_scratch_floats):
+ * Scratch layout, in order (floats; size in cmol_scratch_floats).  All but
+ * scores and logits hold n tokens, one after the other:
  *   x[d_model]              residual stream
  *   xnorm[d_model]          post-RMSNorm temp
  *   q[n_heads*d_head]       Q projection, then concatenated attention output
@@ -164,30 +165,30 @@ void cmol_rope_apply_split(float *q, float *k,
     rope_rotate(k, n_kv_heads, head_dim, pos, freq_base, 1);
 }
 
-size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx) {
-    return 3u * (size_t)hp->d_model
+size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx, int batch) {
+    size_t per_token = 3u * (size_t)hp->d_model
          + (size_t)hp->n_heads * (size_t)hp->d_head
          + 2u * (size_t)hp->n_kv_heads * (size_t)hp->d_head
-         + (size_t)max_ctx
-         + 2u * (size_t)hp->d_ffn
-         + (size_t)hp->vocab_size;
+         + 2u * (size_t)hp->d_ffn;
+    return (size_t)batch * per_token + (size_t)max_ctx + (size_t)hp->vocab_size;
 }
 
 /* =========================================================================
  * cmol_model_forward / cmol_model_prefill
  *
- * Transformer forward pass for one token at position `pos`.
- * Returns a pointer to logits[vocab_size] in session->scratch, or NULL if any
- * required tensor is missing.  With want_logits == 0 the logits are not
+ * Transformer forward pass for n tokens from position `pos`.
+ * Returns a pointer to the last token's logits[vocab_size] in session->scratch,
+ * or NULL if any required tensor is missing.  With want_logits == 0 the logits are not
  * computed and the returned pointer only signals success.
  * ====================================================================== */
 
 static float *model_run(const cmol_model_t  *model,
                         struct cmol_session *session,
-                        int32_t              token,
+                        const int32_t       *tokens,
+                        int                  n,
                         int                  pos,
                         int                  want_logits) {
-    if (!model || !session) return NULL;
+    if (!model || !session || n < 1) return NULL;
 
     const cmol_hparams_t *hp       = &model->hparams;
     const cmol_kernels_t *kn       = &model->kernels;
@@ -199,21 +200,21 @@ static float *model_run(const cmol_model_t  *model,
     int kv    = hp->n_kv_heads * hp->d_head;
     int ctx   = kvcache->max_tokens;
     int d_ffn = hp->d_ffn;
-    int i;
+    int i, t;
     float residual = hp->residual_scale != 0.0f ? hp->residual_scale : 1.0f;
 
     /* Scratch layout (see file-top comment for the full table) */
     float *scratch   = session->scratch;
     float *x         = scratch;                           /* [d]       */
-    float *xnorm     = x       + d;                      /* [d]       */
-    float *q_buf     = xnorm   + d;                      /* [heads*d_head] */
-    float *k_buf     = q_buf   + hp->n_heads * hp->d_head;                    /* [kv]      */
-    float *v_buf     = k_buf   + kv;                     /* [kv]      */
-    float *scores    = v_buf   + kv;                     /* [ctx]     */
-    float *attn_out  = scores  + ctx;                    /* [d]       */
-    float *ffn_gate  = attn_out + d;                     /* [d_ffn]   */
-    float *ffn_up    = ffn_gate + d_ffn;                 /* [d_ffn]   */
-    float *logits    = ffn_up  + d_ffn;                  /* [vocab_size] */
+    float *xnorm     = x        + n * d;                 /* [d]       */
+    float *q_buf     = xnorm    + n * d;                 /* [heads*d_head] */
+    float *k_buf     = q_buf    + n * hp->n_heads * hp->d_head; /* [kv]  */
+    float *v_buf     = k_buf    + n * kv;                /* [kv]      */
+    float *scores    = v_buf    + n * kv;                /* [ctx]     */
+    float *attn_out  = scores   + ctx;                   /* [d]       */
+    float *ffn_gate  = attn_out + n * d;                 /* [d_ffn]   */
+    float *ffn_up    = ffn_gate + n * d_ffn;             /* [d_ffn]   */
+    float *logits    = ffn_up   + n * d_ffn;             /* [vocab_size] */
 
     /* ── 1. Token embedding lookup ──────────────────────────────────── */
     cmol_tensor_t *embd = cmol__find_tensor(tensors, n_tens, "token_embd.weight");
@@ -221,10 +222,11 @@ static float *model_run(const cmol_model_t  *model,
 
     {
         size_t row = cmol__row_bytes(d, embd->dtype);
-        cmol_dequant_row((const uint8_t *)embd->data + (size_t)token * row,
-                         x, d, embd->dtype);
+        for (t = 0; t < n; t++)
+            cmol_dequant_row((const uint8_t *)embd->data + (size_t)tokens[t] * row,
+                             x + t * d, d, embd->dtype);
         if (hp->embd_scale != 0.0f)
-            for (i = 0; i < d; i++) x[i] *= hp->embd_scale;
+            for (i = 0; i < n * d; i++) x[i] *= hp->embd_scale;
     }
 
     /* ── 2. Transformer layers ──────────────────────────────────────── */
@@ -236,14 +238,16 @@ static float *model_run(const cmol_model_t  *model,
             cmol__find_blk(tensors, n_tens, layer, "attn_norm.weight");
         if (!attn_norm) return NULL;
 
-        cmol_rms_norm(x, (float *)attn_norm->data, xnorm, d, hp->rms_norm_eps);
+        for (t = 0; t < n; t++)
+            cmol_rms_norm(x + t * d, (float *)attn_norm->data, xnorm + t * d,
+                          d, hp->rms_norm_eps);
 
-        cmol_attn_forward(hp, kn, layer, pos,
+        cmol_attn_forward(hp, kn, layer, pos, n,
                           xnorm, q_buf, k_buf, v_buf, scores, attn_out,
                           kvcache, tensors, n_tens);
 
         /* Residual */
-        for (i = 0; i < d; i++) x[i] += residual * attn_out[i];
+        for (i = 0; i < n * d; i++) x[i] += residual * attn_out[i];
 
         /* ---- 2b. FFN sub-layer (SwiGLU) ----------------------------- */
         cmol_tensor_t *ffn_norm =
@@ -256,21 +260,23 @@ static float *model_run(const cmol_model_t  *model,
             cmol__find_blk(tensors, n_tens, layer, "ffn_down.weight");
         if (!ffn_norm || !ffn_gate_w || !ffn_up_w || !ffn_down_w) return NULL;
 
-        cmol_rms_norm(x, (float *)ffn_norm->data, xnorm, d, hp->rms_norm_eps);
+        for (t = 0; t < n; t++)
+            cmol_rms_norm(x + t * d, (float *)ffn_norm->data, xnorm + t * d,
+                          d, hp->rms_norm_eps);
 
-        kn->matmul(ffn_gate, ffn_gate_w->data, xnorm,
-                   d_ffn, d, 1, ffn_gate_w->dtype);
-        kn->matmul(ffn_up,   ffn_up_w->data,   xnorm,
-                   d_ffn, d, 1, ffn_up_w->dtype);
+        cmol_matmul_tokens(kn, ffn_gate, ffn_gate_w->data, xnorm,
+                           d_ffn, d, n, ffn_gate_w->dtype);
+        cmol_matmul_tokens(kn, ffn_up,   ffn_up_w->data,   xnorm,
+                           d_ffn, d, n, ffn_up_w->dtype);
 
-        cmol_swiglu(ffn_gate, ffn_up, ffn_gate, d_ffn); /* result in ffn_gate */
+        cmol_swiglu(ffn_gate, ffn_up, ffn_gate, n * d_ffn); /* result in ffn_gate */
 
         /* ffn_down: [d_model × d_ffn] · ffn_gate → attn_out (reused buf) */
-        kn->matmul(attn_out, ffn_down_w->data, ffn_gate,
-                   d, d_ffn, 1, ffn_down_w->dtype);
+        cmol_matmul_tokens(kn, attn_out, ffn_down_w->data, ffn_gate,
+                           d, d_ffn, n, ffn_down_w->dtype);
 
         /* Residual */
-        for (i = 0; i < d; i++) x[i] += residual * attn_out[i];
+        for (i = 0; i < n * d; i++) x[i] += residual * attn_out[i];
     }
 
     if (!want_logits) return logits;
@@ -279,7 +285,8 @@ static float *model_run(const cmol_model_t  *model,
     cmol_tensor_t *output_norm =
         cmol__find_tensor(tensors, n_tens, "output_norm.weight");
     if (!output_norm) return NULL;
-    cmol_rms_norm(x, (float *)output_norm->data, xnorm, d, hp->rms_norm_eps);
+    cmol_rms_norm(x + (n - 1) * d, (float *)output_norm->data, xnorm, d,
+                  hp->rms_norm_eps);
 
     cmol_tensor_t *lm_head = cmol__find_tensor(tensors, n_tens, "output.weight");
     if (!lm_head && hp->tie_embeddings) lm_head = embd; /* tied embeddings */
@@ -297,12 +304,13 @@ float *cmol_model_forward(const cmol_model_t  *model,
                            struct cmol_session *session,
                            int32_t              token,
                            int                  pos) {
-    return model_run(model, session, token, pos, 1);
+    return model_run(model, session, &token, 1, pos, 1);
 }
 
 cmol_err_t cmol_model_prefill(const cmol_model_t  *model,
                               struct cmol_session *session,
-                              int32_t              token,
+                              const int32_t       *tokens,
+                              int                  n,
                               int                  pos) {
-    return model_run(model, session, token, pos, 0) ? CMOL_OK : CMOL_ERR_INVALID;
+    return model_run(model, session, tokens, n, pos, 0) ? CMOL_OK : CMOL_ERR_INVALID;
 }

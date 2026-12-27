@@ -94,14 +94,14 @@ typedef void (*cmol_log_fn_t)(int level, const char *msg, void *userdata);
 typedef struct {
     int           max_ctx;       /* max context window tokens (≤ 8192)    */
     int           max_sessions;  /* concurrent sessions to pre-allocate   */
-    int           prefill_chunk; /* internal prefill batch size (tokens)  */
+    int           prefill_chunk; /* prompt tokens per cmol_step: 4, or 1  */
     cmol_log_fn_t log_fn;        /* optional log callback; NULL = silent  */
     void         *log_ud;        /* passed through to log_fn              */
 } cmol_config_t;
 
 /* Sensible defaults for interactive / REPL use */
 #define CMOL_DEFAULT_CONFIG \
-    { .max_ctx = 2048, .max_sessions = 4, .prefill_chunk = 512, \
+    { .max_ctx = 2048, .max_sessions = 4, .prefill_chunk = 4, \
       .log_fn = NULL, .log_ud = NULL }
 
 /* =========================================================================
@@ -318,7 +318,8 @@ cmol_err_t cmol_generate(cmol_session_t          *s,
  * cmol_begin prepares the prompt and copies `params`; it does no inference.
  * Each cmol_step then does at most one forward pass and returns:
  *
- *   CMOL_STEP_PROMPT — read one prompt token; nothing generated yet
+ *   CMOL_STEP_PROMPT — read up to four prompt tokens (cmol_session_pos tells how
+ *                      many); nothing generated yet
  *   CMOL_STEP_TOKEN  — *token is the next token of the reply
  *   CMOL_STEP_DONE   — finished.  *token is the token that ended the reply, or -1
  *                      if max_new_tokens or the context limit was reached

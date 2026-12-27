@@ -313,9 +313,9 @@ Reading a system prompt with 6 explained tools (about 750 tokens) and loading it
 
 | Model | Read | Load | File |
 |-------|------|------|------|
-| Granite 4.0 350M | 7.7 s | 0.03 s | 45 MB |
-| Qwen3-0.6B | 15 s | 0.13 s | 172 MB |
-| Qwen3-1.7B | 34 s | 0.14 s | 172 MB |
+| Granite 4.0 350M | 5.3 s | 0.03 s | 45 MB |
+| Qwen3-0.6B | 9.4 s | 0.13 s | 172 MB |
+| Qwen3-1.7B | 23 s | 0.14 s | 172 MB |
 
 Which function when:
 
@@ -517,7 +517,7 @@ def check(r):
     return r
 
 err = C.c_int()
-model = lib.cmol_load(sys.argv[1].encode(), Config(2048, 1, 512, None, None), err)
+model = lib.cmol_load(sys.argv[1].encode(), Config(2048, 1, 4, None, None), err)
 check(err.value)
 session = lib.cmol_session_acquire(model)
 
@@ -557,7 +557,7 @@ except cmol.CmolError:
 
 For raw streams, bind `cmol_begin`, `cmol_step` and `cmol_decode_token` the same way and do the rest in your language.
 
-In a runtime with its own scheduler, such as an Erlang-style VM, make one `cmol_step` or `cmol_chat_step` the unit of work. A step can still take many milliseconds, so run it where blocking is allowed. One thread at a time may use a session; different sessions can run in parallel.
+In a runtime with its own scheduler, such as an Erlang-style VM, make one `cmol_step` or `cmol_chat_step` the unit of work. A step can still take many milliseconds, so run it where blocking is allowed. The longest steps read four prompt tokens at once; see [Reading the prompt](#reading-the-prompt). One thread at a time may use a session; different sessions can run in parallel.
 
 ## Embedding
 
@@ -571,7 +571,20 @@ From another makefile, include `cmol.mk`, compile `$(CMOL_SRCS)` with `$(CMOL_CF
 | `CMOL_CLOCK=0` | `CMOL_NO_CLOCK` | random seeds; set `params.seed` yourself |
 | `CMOL_PLATFORM=none` | the last three | everything that needs an operating system |
 
-On 64-bit ARM, `cmol_step` needs about 11 KB of stack for its largest buffer. With a grammar it is about 13 KB, on every CPU. If 11 KB is too much, compile with `-DCMOL_NEON_CHUNK=2048`: under 3 KB, but slower with models whose rows are wider than that.
+### Reading the prompt
+
+On ARM CPUs with NEON, and on the Pi Zero, a step reads four prompt tokens at once. Every weight is then unpacked once for four tokens, which makes reading 1.6 to 2 times as fast on an Apple M1. The result is the same, and replies are no slower or faster. Up to three tokens at the end are read one by one.
+
+Such a step takes two to three times as long as one that reads a single token. If your program has something else to do in between, such as drawing a frame, set `prefill_chunk = 1` in `cmol_config_t`: more, shorter steps, and slower in total. It also saves some memory per session (70 to 260 KB with our test models) and stack:
+
+| Largest buffer on the stack | `prefill_chunk = 4` | `prefill_chunk = 1` |
+|-----------------------------|---------------------|---------------------|
+| 64-bit ARM | 21 KB | 11 KB |
+| 64-bit ARM, `-DCMOL_NEON_CHUNK=2048` (slower with wide models) | 11 KB | 3 KB |
+| 32-bit ARM with NEON | 11 KB | 3 KB |
+| Pi Zero | 10 KB | 5 KB |
+
+With a grammar, about 13 KB on every CPU, if that is more.
 
 `cmol_load_buffer` loads a model from memory. See [examples/baremetal](../examples/baremetal).
 

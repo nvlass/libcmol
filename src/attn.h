@@ -12,33 +12,35 @@
 #include "cmol_internal.h"
 
 /*
- * cmol_attn_forward — one attention sub-layer for token at position `pos`.
+ * cmol_attn_forward — one attention sub-layer for `n` tokens from position `pos`.
  *
  * Steps performed:
  *   1. Q, K, V projections (quantised matmul via kn->matmul)
  *   2. Optional QK-norm (blk.{layer}.attn_q_norm / attn_k_norm, SmolLM3)
  *   3. RoPE — skipped for NoPE layers (no_rope_layer_interval)
- *   4. Write K, V into kvcache at position `pos`
- *   5. GQA scaled dot-product attention over [0 .. pos]
+ *   4. Write K, V of all n tokens into kvcache from position `pos`
+ *   5. GQA scaled dot-product attention, each token over [0 .. its position]
  *   6. Output projection (attn_output.weight) into `out`
  *
- * Buffer sizes (in floats):
- *   q       [hp->n_heads * hp->d_head]     (d_model for most models)
- *   k_buf   [hp->n_kv_heads * hp->d_head]
- *   v_buf   [hp->n_kv_heads * hp->d_head]
+ * Buffer sizes (in floats; one token after the other):
+ *   xnorm   [n][hp->d_model]
+ *   q       [n][hp->n_heads * hp->d_head]  (d_model for most models)
+ *   k_buf   [n][hp->n_kv_heads * hp->d_head]
+ *   v_buf   [n][hp->n_kv_heads * hp->d_head]
  *   scores  [kvcache->max_tokens]
- *   out     [hp->d_model]
+ *   out     [n][hp->d_model]
  */
 void cmol_attn_forward(const cmol_hparams_t *hp,
                         const cmol_kernels_t *kn,
                         int                   layer,
                         int                   pos,
-                        const float          *xnorm,  /* [d_model] RMSNorm'd */
-                        float                *q,      /* [heads*d_head] scratch */
-                        float                *k_buf,  /* [kv_dim]  scratch   */
-                        float                *v_buf,  /* [kv_dim]  scratch   */
-                        float                *scores, /* [max_ctx] scratch   */
-                        float                *out,    /* [d_model] result    */
+                        int                   n,
+                        const float          *xnorm,  /* RMSNorm'd */
+                        float                *q,      /* scratch   */
+                        float                *k_buf,  /* scratch   */
+                        float                *v_buf,  /* scratch   */
+                        float                *scores, /* scratch   */
+                        float                *out,    /* result    */
                         cmol_kvcache_t       *kvcache,
                         cmol_tensor_t        *tensors,
                         int                   n_tensors);

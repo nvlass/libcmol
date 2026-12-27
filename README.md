@@ -6,6 +6,7 @@ Minimal, embeddable C inference library for small language models: SmolLM2 (135M
 
 - Single-header release artifact — drop `cmol.h` into any C project
 - Zero allocations after `cmol_load()` — fully arena-based
+- Reads prompts four tokens at a time on ARM
 - Grammars (GBNF): replies and tool calls that are always in the right form
 - Saved sessions: read a long system prompt once, load it in a fraction of a second afterwards
 - GGUF model format — compatible with the broader llama.cpp ecosystem

@@ -88,7 +88,7 @@ static size_t cmol__arena_size(const cmol_hparams_t *hp,
     size_t kv_per_session = 2u
         * (size_t)nl * (size_t)ctx * (size_t)kv * sizeof(float);
 
-    size_t scratch_per_session = cmol_scratch_floats(hp, ctx) * sizeof(float);
+    size_t scratch_per_session = cmol_scratch_floats(hp, ctx, cfg->prefill_chunk) * sizeof(float);
 
     /* Per-session token buffer for encode during generate */
     size_t tokbuf_per_session = (size_t)ctx * sizeof(int32_t);
@@ -132,7 +132,8 @@ static cmol_err_t plan_load(const cmol_mmap_t *file, const cmol_config_t *cfg,
         c->max_ctx = hp.model_max_ctx;
     if (c->max_sessions <= 0)                c->max_sessions  = 4;
     if (c->max_sessions > CMOL_MAX_SESSIONS) c->max_sessions  = CMOL_MAX_SESSIONS;
-    if (c->prefill_chunk <= 0)               c->prefill_chunk = 512;
+    /* Only four at once is faster, and only with a kernel for it. */
+    c->prefill_chunk = c->prefill_chunk != 1 && cmol_kernels_select().matmul4 ? 4 : 1;
 
     *work_size = model_hdr_size() + cmol__arena_size(&hp, c, n_tensors);
     return CMOL_OK;
@@ -143,7 +144,7 @@ static cmol_err_t init_sessions(cmol_model_t *m) {
     int                   ctx = m->cfg.max_ctx;
     size_t kv_floats = (size_t)hp->n_layers * (size_t)ctx
                      * (size_t)(hp->n_kv_heads * hp->d_head);
-    size_t scratch_floats = cmol_scratch_floats(hp, ctx);
+    size_t scratch_floats = cmol_scratch_floats(hp, ctx, m->cfg.prefill_chunk);
     int    i;
 
     m->session_slots = (struct cmol_session *)cmol_arena_alloc_n(
@@ -576,10 +577,14 @@ int cmol_step(cmol_session_t *s, int32_t *token) {
         int last = g->i_prompt == g->n_prompt - 1;
         next = s->token_buf[g->i_prompt];
         if (!last || g->n_left == 0) {
-            cmol_err_t rc = cmol_model_prefill(m, s, next, pos);
+            int        n  = g->n_prompt - g->i_prompt - (g->n_left != 0);
+            cmol_err_t rc;
+            n  = n >= m->cfg.prefill_chunk ? m->cfg.prefill_chunk : 1;
+            rc = cmol_model_prefill(m, s, s->token_buf + g->i_prompt, n, pos);
             if (rc != CMOL_OK) { g->active = 0; return rc; }
-            g->i_prompt++;
-            s->kvcache.n_tokens = pos + 1;
+            last = g->i_prompt + n == g->n_prompt;
+            g->i_prompt += n;
+            s->kvcache.n_tokens = pos + n;
             if (!last) return CMOL_STEP_PROMPT;
             g->active = 0;
             return CMOL_STEP_DONE;

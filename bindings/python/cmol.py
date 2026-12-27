@@ -100,7 +100,7 @@ def _check(code):
 class Model:
     def __init__(self, path, max_ctx=2048, max_sessions=1):
         err = C.c_int()
-        self._ptr = _lib.cmol_load(os.fsencode(path), _Config(max_ctx, max_sessions, 512, None, None), err)
+        self._ptr = _lib.cmol_load(os.fsencode(path), _Config(max_ctx, max_sessions, 4, None, None), err)
         _check(err.value)
 
     def chat(self, system=None, tools=None, **options):

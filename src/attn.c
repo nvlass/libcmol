@@ -71,6 +71,7 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
                         const cmol_kernels_t *kn,
                         int                   layer,
                         int                   pos,
+                        int                   n,
                         const float          *xnorm,
                         float                *q,
                         float                *k_buf,
@@ -87,6 +88,7 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     int d_model    = hp->d_model;
     int kv_dim     = n_kv_heads * d_head;
     int q_dim      = n_heads * d_head;   /* may differ from d_model */
+    int t, h;
 
     /* ── 1. Project Q, K, V ─────────────────────────────────────────── */
     cmol_tensor_t *wq = cmol__find_blk(tensors, n_tensors, layer, "attn_q.weight");
@@ -94,13 +96,13 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     cmol_tensor_t *wv = cmol__find_blk(tensors, n_tensors, layer, "attn_v.weight");
     cmol_tensor_t *wo = cmol__find_blk(tensors, n_tensors, layer, "attn_output.weight");
     if (!wq || !wk || !wv || !wo) {
-        memset(out, 0, (size_t)d_model * sizeof(float));
+        memset(out, 0, (size_t)n * d_model * sizeof(float));
         return;
     }
 
-    kn->matmul(q,     wq->data, xnorm, q_dim,   d_model, 1, wq->dtype);
-    kn->matmul(k_buf, wk->data, xnorm, kv_dim,  d_model, 1, wk->dtype);
-    kn->matmul(v_buf, wv->data, xnorm, kv_dim,  d_model, 1, wv->dtype);
+    cmol_matmul_tokens(kn, q,     wq->data, xnorm, q_dim,  d_model, n, wq->dtype);
+    cmol_matmul_tokens(kn, k_buf, wk->data, xnorm, kv_dim, d_model, n, wk->dtype);
+    cmol_matmul_tokens(kn, v_buf, wv->data, xnorm, kv_dim, d_model, n, wv->dtype);
 
     /* ── 2. Optional QK normalization (SmolLM3 / Falcon3 style) ─────── */
     {
@@ -108,16 +110,15 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
             cmol__find_blk(tensors, n_tensors, layer, "attn_q_norm.weight");
         cmol_tensor_t *k_norm =
             cmol__find_blk(tensors, n_tensors, layer, "attn_k_norm.weight");
-        int h;
         if (q_norm) {
             float *w = (float *)q_norm->data; /* shape [d_head], shared over heads */
-            for (h = 0; h < n_heads; h++)
+            for (h = 0; h < n * n_heads; h++)
                 cmol_rms_norm(q + h * d_head, w,
                               q + h * d_head, d_head, hp->rms_norm_eps);
         }
         if (k_norm) {
             float *w = (float *)k_norm->data;
-            for (h = 0; h < n_kv_heads; h++)
+            for (h = 0; h < n * n_kv_heads; h++)
                 cmol_rms_norm(k_buf + h * d_head, w,
                               k_buf + h * d_head, d_head, hp->rms_norm_eps);
         }
@@ -127,46 +128,42 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     {
         int nope = hp->no_rope_layer_interval > 0
                    && (layer + 1) % hp->no_rope_layer_interval == 0;
-        if (!nope)
+        for (t = 0; t < n && !nope; t++)
             (hp->rope_split ? cmol_rope_apply_split : cmol_rope_apply)(
-                q, k_buf, pos, n_heads, n_kv_heads, d_head,
-                hp->rope_freq_base);
+                q + t * q_dim, k_buf + t * kv_dim, pos + t,
+                n_heads, n_kv_heads, d_head, hp->rope_freq_base);
     }
 
-    /* ── 4. Write K, V into cache at position `pos` ──────────────────── */
+    /* ── 4. Write K, V into cache from position `pos` ────────────────── */
     {
-        int stride = n_kv_heads * d_head; /* floats per position per layer */
-        float *kc = kvcache->k +
-                    ((size_t)layer * kvcache->max_tokens + pos) * stride;
-        float *vc = kvcache->v +
-                    ((size_t)layer * kvcache->max_tokens + pos) * stride;
-        memcpy(kc, k_buf, (size_t)kv_dim * sizeof(float));
-        memcpy(vc, v_buf, (size_t)kv_dim * sizeof(float));
+        size_t at = ((size_t)layer * kvcache->max_tokens + pos) * kv_dim;
+        memcpy(kvcache->k + at, k_buf, (size_t)n * kv_dim * sizeof(float));
+        memcpy(kvcache->v + at, v_buf, (size_t)n * kv_dim * sizeof(float));
     }
 
     /* ── 5. GQA scaled dot-product attention ────────────────────────── */
     float scale  = hp->attn_scale != 0.0f ? hp->attn_scale
                                           : 1.0f / sqrtf((float)d_head);
-    int   seqlen = pos + 1;   /* positions 0 .. pos inclusive */
-    int   stride = n_kv_heads * d_head;
-    int   h;
 
     /* Each head's query is finished with once its scores are computed, so the
      * head's output overwrites it: q ends up as the concatenated output. */
-    for (h = 0; h < n_heads; h++) {
-        int    h_kv  = h * n_kv_heads / n_heads;   /* GQA head mapping */
-        float *qh    = q + h * d_head;
-        size_t base  = (size_t)layer * kvcache->max_tokens * stride
-                     + h_kv * d_head;
+    for (t = 0; t < n; t++) {
+        int seqlen = pos + t + 1;   /* up to this token, not the later ones */
+        for (h = 0; h < n_heads; h++) {
+            int    h_kv  = h * n_kv_heads / n_heads;   /* GQA head mapping */
+            float *qh    = q + t * q_dim + h * d_head;
+            size_t base  = (size_t)layer * kvcache->max_tokens * kv_dim
+                         + h_kv * d_head;
 
-        cmol_attn_scores(scores, qh, kvcache->k + base, stride,
-                         seqlen, d_head, scale);
-        cmol_softmax(scores, seqlen);
-        memset(qh, 0, (size_t)d_head * sizeof(float));
-        cmol_attn_weighted_sum(qh, scores, kvcache->v + base, stride,
-                               seqlen, d_head);
+            cmol_attn_scores(scores, qh, kvcache->k + base, kv_dim,
+                             seqlen, d_head, scale);
+            cmol_softmax(scores, seqlen);
+            memset(qh, 0, (size_t)d_head * sizeof(float));
+            cmol_attn_weighted_sum(qh, scores, kvcache->v + base, kv_dim,
+                                   seqlen, d_head);
+        }
     }
 
     /* ── 6. Output projection: wo @ q → out ──────────────────────────── */
-    kn->matmul(out, wo->data, q, d_model, q_dim, 1, wo->dtype);
+    cmol_matmul_tokens(kn, out, wo->data, q, d_model, q_dim, n, wo->dtype);
 }

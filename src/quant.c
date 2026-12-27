@@ -319,6 +319,12 @@ static inline int block_params(cmol_dtype_t dtype, size_t *bsz) {
     }
 }
 
+/* The formats that the integer kernels handle. */
+static inline int is_quantised(cmol_dtype_t dtype) {
+    return dtype == CMOL_DTYPE_Q5_0 || dtype == CMOL_DTYPE_Q8_0 ||
+           dtype == CMOL_DTYPE_Q4_K || dtype == CMOL_DTYPE_Q6_K;
+}
+
 /* Dequantise one block at address `blk` of `dtype` into `tmp`.
  * Assumes `blk` is correctly aligned (it comes from the GGUF mmap). */
 static inline void dequant_block(const void *blk, float *tmp, cmol_dtype_t dtype) {
@@ -400,13 +406,25 @@ void cmol_matmul_scalar(float *out, const void *a, const float *b,
  * Assumes little-endian, like the rest of the GGUF code.
  * ====================================================================== */
 
-#define INT_CHUNK 2048 /* activation values per pass; multiple of 256 */
+/* Activation values per pass and token; multiples of 256.  Four tokens at once
+ * get fewer, to save stack: 2.25 bytes per value and token. */
+#define INT_CHUNK  2048
+#define INT_CHUNK4 1024
 
+/* N tokens, interleaved: q holds 4 values of each token in turn. */
 typedef struct {
-    float   d[INT_CHUNK / 32];     /* scale per 32 (Q5_0/Q8_0) or 256 values */
-    int16_t sums[INT_CHUNK / 16];  /* sum of each 16 values                  */
-    int16_t q[INT_CHUNK];          /* int8 range; order within 4: INT_SLOT   */
+    float   *d;     /* scale per 32 (Q5_0/Q8_0) or 256 values */
+    int16_t *sums;  /* sum of each 16 values                  */
+    int16_t *q;     /* int8 range; order within 4: INT_SLOT   */
 } int_act_t;
+
+/* The row functions are written for N tokens and compiled for 1 and 4. */
+#if defined(__GNUC__)
+#  define INT_ROW static inline __attribute__((always_inline))
+#else
+#  define INT_ROW static inline
+#endif
+#define EACH_TOKEN(t, N) for (t = 0; t < (N); t++)
 
 static inline uint32_t int_load32(const void *p) {
     uint32_t w;
@@ -417,6 +435,7 @@ static inline uint32_t int_load32(const void *p) {
 #if defined(__ARM_FEATURE_SIMD32) && defined(__GNUC__)
 
 #define INT_KERNEL_NAME "int-smlad"
+#define INT_MATMUL4 cmol_matmul4_int /* half the instructions per value */
 /* ARM11 has no hardware prefetcher: ~25% less time on a Pi Zero, flat from 96
  * to 256 bytes ahead.  Gains nothing, or slows things down, on an Apple M1. */
 #define INT_PREFETCH(p) __builtin_prefetch((const char *)(p) + 128)
@@ -438,6 +457,7 @@ static inline int32_t int_dot4(int32_t acc, uint32_t v, const int16_t *x) {
 #else
 
 #define INT_KERNEL_NAME "int"
+#define INT_MATMUL4 NULL /* compilers vectorise the code for one token better */
 #define INT_PREFETCH(p) ((void)0)
 #define INT_SLOT(j) (j)
 
@@ -450,7 +470,9 @@ static inline int32_t int_dot4(int32_t acc, uint32_t v, const int16_t *x) {
 
 #endif
 
-static void int_quantise_act(int_act_t *act, const float *x, int len, int bs) {
+/* Quantise token t of N. */
+static void int_quantise_act(const int_act_t *act, const float *x, int len, int bs,
+                             int t, int N) {
     int i, j;
     for (i = 0; i < len; i += bs) {
         float amax = 0.0f, inv;
@@ -459,35 +481,41 @@ static void int_quantise_act(int_act_t *act, const float *x, int len, int bs) {
             if (v > amax) amax = v;
         }
         inv = amax > 0.0f ? 127.0f / amax : 0.0f;
-        act->d[i / bs] = amax / 127.0f;
+        act->d[i / bs * N + t] = amax / 127.0f;
         for (j = 0; j < bs; j++) {
             float v = x[i + j] * inv;
-            act->q[i + INT_SLOT(j)] = (int16_t)(v + (v < 0.0f ? -0.5f : 0.5f));
+            act->q[(i + (j & ~3)) * N + 4 * t + INT_SLOT(j & 3)] =
+                (int16_t)(v + (v < 0.0f ? -0.5f : 0.5f));
         }
     }
     for (i = 0; i < len; i += 16) {
         int32_t s = 0;
-        for (j = 0; j < 16; j++) s += act->q[i + j];
-        act->sums[i / 16] = (int16_t)s;
+        for (j = 0; j < 16; j++) s += act->q[(i + (j & ~3)) * N + 4 * t + (j & 3)];
+        act->sums[i / 16 * N + t] = (int16_t)s;
     }
 }
 
-static float int_row_q8_0(const q8_0_block_t *w, const int_act_t *act, int nb) {
+INT_ROW void int_row_q8_0(const q8_0_block_t *w, const int_act_t *act, int nb,
+                          float *acc, const int N) {
     const int16_t *x = act->q, *sums = act->sums;
-    float acc = 0.0f;
-    int   i, j;
-    for (i = 0; i < nb; i++, x += 32, sums += 2) {
-        int32_t s = 0;
+    int i, j, t;
+    for (i = 0; i < nb; i++, x += 32 * N, sums += 2 * N) {
+        int32_t s[4] = { 0 };
+        float   d    = f16_to_f32(w[i].d);
         INT_PREFETCH(w + i);
-        for (j = 0; j < 32; j += 4)
-            s = int_dot4(s, int_load32(w[i].qs + j) ^ 0x80808080u, x + j);
-        s   -= 128 * (sums[0] + sums[1]);
-        acc += f16_to_f32(w[i].d) * act->d[i] * (float)s;
+        for (j = 0; j < 32; j += 4) {
+            uint32_t v = int_load32(w[i].qs + j) ^ 0x80808080u;
+            EACH_TOKEN(t, N) s[t] = int_dot4(s[t], v, x + j * N + 4 * t);
+        }
+        EACH_TOKEN(t, N) {
+            s[t]   -= 128 * (sums[t] + sums[N + t]);
+            acc[t] += d * act->d[i * N + t] * (float)s[t];
+        }
     }
-    return acc;
 }
 
-static float int_row_q5_0(const q5_0_block_t *w, const int_act_t *act, int nb) {
+INT_ROW void int_row_q5_0(const q5_0_block_t *w, const int_act_t *act, int nb,
+                          float *acc, const int N) {
     /* four bits -> bit 4 of four bytes */
     static const uint32_t bit4[16] = {
         0x00000000u, 0x00000010u, 0x00001000u, 0x00001010u,
@@ -496,121 +524,144 @@ static float int_row_q5_0(const q5_0_block_t *w, const int_act_t *act, int nb) {
         0x10100000u, 0x10100010u, 0x10101000u, 0x10101010u,
     };
     const int16_t *x = act->q, *sums = act->sums;
-    float acc = 0.0f;
-    int   i, j;
-    for (i = 0; i < nb; i++, x += 32, sums += 2) {
-        uint32_t qh = int_load32(w[i].qh);
-        int32_t  lo = 0, hi = 0;
+    int i, j, t;
+    for (i = 0; i < nb; i++, x += 32 * N, sums += 2 * N) {
+        uint32_t qh   = int_load32(w[i].qh);
+        int32_t  s[4] = { 0 };
+        float    d    = f16_to_f32(w[i].d);
         INT_PREFETCH(w + i);
         for (j = 0; j < 16; j += 4, qh >>= 4) {
-            uint32_t q = int_load32(w[i].qs + j);
-            lo = int_dot4(lo, ( q       & 0x0F0F0F0Fu) | bit4[ qh        & 15u], x + j);
-            hi = int_dot4(hi, ((q >> 4) & 0x0F0F0F0Fu) | bit4[(qh >> 16) & 15u], x + j + 16);
+            uint32_t q  = int_load32(w[i].qs + j);
+            uint32_t lo = ( q       & 0x0F0F0F0Fu) | bit4[ qh        & 15u];
+            uint32_t hi = ((q >> 4) & 0x0F0F0F0Fu) | bit4[(qh >> 16) & 15u];
+            EACH_TOKEN(t, N) s[t] = int_dot4(s[t], lo, x + j * N + 4 * t);
+            EACH_TOKEN(t, N) s[t] = int_dot4(s[t], hi, x + (j + 16) * N + 4 * t);
         }
-        lo  += hi - 16 * (sums[0] + sums[1]);
-        acc += f16_to_f32(w[i].d) * act->d[i] * (float)lo;
+        EACH_TOKEN(t, N) {
+            s[t]   -= 16 * (sums[t] + sums[N + t]);
+            acc[t] += d * act->d[i * N + t] * (float)s[t];
+        }
     }
-    return acc;
 }
 
-static float int_row_q4_k(const q4_k_block_t *w, const int_act_t *act, int nb) {
+INT_ROW void int_row_q4_k(const q4_k_block_t *w, const int_act_t *act, int nb,
+                          float *acc, const int N) {
     const int16_t *x = act->q, *sums = act->sums;
-    float acc = 0.0f;
-    int   i, p, j;
+    int i, p, j, t;
     for (i = 0; i < nb; i++) {
-        int32_t dot = 0, mins = 0;
-        for (p = 0; p < 4; p++, x += 64, sums += 4) {
+        int32_t dot[4] = { 0 }, mins[4] = { 0 };
+        float   d = f16_to_f32(w[i].d), dmin = f16_to_f32(w[i].dmin);
+        for (p = 0; p < 4; p++, x += 64 * N, sums += 4 * N) {
             const uint8_t *qs = w[i].qs + p * 32;
-            int32_t lo = 0, hi = 0;
+            int32_t lo[4] = { 0 }, hi[4] = { 0 };
             uint8_t sc0, mn0, sc1, mn1;
             INT_PREFETCH(qs);
             q4k_get_scale_min(2 * p,     w[i].scales, &sc0, &mn0);
             q4k_get_scale_min(2 * p + 1, w[i].scales, &sc1, &mn1);
             for (j = 0; j < 32; j += 4) {
-                uint32_t q = int_load32(qs + j);
-                lo = int_dot4(lo,  q       & 0x0F0F0F0Fu, x + j);
-                hi = int_dot4(hi, (q >> 4) & 0x0F0F0F0Fu, x + j + 32);
+                uint32_t q  = int_load32(qs + j);
+                uint32_t v0 = q & 0x0F0F0F0Fu, v1 = (q >> 4) & 0x0F0F0F0Fu;
+                EACH_TOKEN(t, N) lo[t] = int_dot4(lo[t], v0, x + j * N + 4 * t);
+                EACH_TOKEN(t, N) hi[t] = int_dot4(hi[t], v1, x + (j + 32) * N + 4 * t);
             }
-            dot  += lo * sc0 + hi * sc1;
-            mins += (sums[0] + sums[1]) * mn0 + (sums[2] + sums[3]) * mn1;
+            EACH_TOKEN(t, N) {
+                dot[t]  += lo[t] * sc0 + hi[t] * sc1;
+                mins[t] += (sums[t]         + sums[N + t])     * mn0
+                         + (sums[2 * N + t] + sums[3 * N + t]) * mn1;
+            }
         }
-        acc += act->d[i] * (f16_to_f32(w[i].d) * (float)dot
-                            - f16_to_f32(w[i].dmin) * (float)mins);
+        EACH_TOKEN(t, N)
+            acc[t] += act->d[i * N + t] * (d * (float)dot[t] - dmin * (float)mins[t]);
     }
-    return acc;
 }
 
-static float int_row_q6_k(const q6_k_block_t *w, const int_act_t *act, int nb) {
+INT_ROW void int_row_q6_k(const q6_k_block_t *w, const int_act_t *act, int nb,
+                          float *acc, const int N) {
     const uint32_t m4 = 0x0F0F0F0Fu, m2 = 0x30303030u;
     const int16_t *x = act->q, *sums = act->sums;
-    float acc = 0.0f;
-    int   i, g, j;
-    for (i = 0; i < nb; i++, x += 256, sums += 16) {
-        int32_t dot = 0;
+    int i, g, j, t;
+    for (i = 0; i < nb; i++, x += 256 * N, sums += 16 * N) {
+        int32_t dot[4] = { 0 };
+        float   d = f16_to_f32(w[i].d);
         /* 4 groups of 16 columns; each column holds 4 values (see dequant). */
         for (g = 0; g < 4; g++) {
             const uint8_t *ql = w[i].ql + (g >> 1) * 64 + (g & 1) * 16;
             const uint8_t *qh = w[i].qh + g * 16;
             int            s0 = (g >> 1) * 8 + (g & 1);  /* first 16-value run */
-            const int16_t *xg = x + s0 * 16;
-            const int16_t *sm = sums + s0;
+            const int16_t *xg = x + s0 * 16 * N;
+            const int16_t *sm = sums + s0 * N;
             const int8_t  *sc = w[i].scales + s0;
-            int32_t        a = 0, b = 0, c = 0, d = 0;
+            int32_t        s[4][4] = { { 0 } };
             INT_PREFETCH(ql);
             INT_PREFETCH(ql + 32);
             INT_PREFETCH(qh);
             for (j = 0; j < 16; j += 4) {
                 uint32_t l0 = int_load32(ql + j), l1 = int_load32(ql + j + 32);
                 uint32_t h  = int_load32(qh + j);
-                a = int_dot4(a, ( l0       & m4) | ((h << 4) & m2), xg + j);
-                b = int_dot4(b, ( l1       & m4) | ((h << 2) & m2), xg + j + 32);
-                c = int_dot4(c, ((l0 >> 4) & m4) | ( h       & m2), xg + j + 64);
-                d = int_dot4(d, ((l1 >> 4) & m4) | ((h >> 2) & m2), xg + j + 96);
+                uint32_t v0 = ( l0       & m4) | ((h << 4) & m2);
+                uint32_t v1 = ( l1       & m4) | ((h << 2) & m2);
+                uint32_t v2 = ((l0 >> 4) & m4) | ( h       & m2);
+                uint32_t v3 = ((l1 >> 4) & m4) | ((h >> 2) & m2);
+                EACH_TOKEN(t, N) s[0][t] = int_dot4(s[0][t], v0, xg + (j)      * N + 4 * t);
+                EACH_TOKEN(t, N) s[1][t] = int_dot4(s[1][t], v1, xg + (j + 32) * N + 4 * t);
+                EACH_TOKEN(t, N) s[2][t] = int_dot4(s[2][t], v2, xg + (j + 64) * N + 4 * t);
+                EACH_TOKEN(t, N) s[3][t] = int_dot4(s[3][t], v3, xg + (j + 96) * N + 4 * t);
             }
-            dot += sc[0] * (a - 32 * sm[0]) + sc[2] * (b - 32 * sm[2])
-                 + sc[4] * (c - 32 * sm[4]) + sc[6] * (d - 32 * sm[6]);
+            for (j = 0; j < 4; j++)
+                EACH_TOKEN(t, N)
+                    dot[t] += sc[2 * j] * (s[j][t] - 32 * sm[2 * j * N + t]);
         }
-        acc += act->d[i] * f16_to_f32(w[i].d) * (float)dot;
+        EACH_TOKEN(t, N) acc[t] += act->d[i * N + t] * d * (float)dot[t];
     }
-    return acc;
+}
+
+INT_ROW void int_matmul(float *out, const void *a, const float *b, int m, int k,
+                        cmol_dtype_t dtype, const int_act_t *act, int chunk,
+                        const int N) {
+    size_t bsz;
+    int    bs        = block_params(dtype, &bsz), used = k - k % bs, k0, mi, t;
+    size_t row_bytes = (size_t)(k / bs) * bsz;
+
+    for (mi = 0; mi < m * N; mi++) out[mi] = 0.0f;
+
+    for (k0 = 0; k0 < used; k0 += chunk) {
+        int            len = used - k0 < chunk ? used - k0 : chunk;
+        int            nb  = len / bs;
+        const uint8_t *w   = (const uint8_t *)a + (size_t)(k0 / bs) * bsz;
+
+        EACH_TOKEN(t, N)
+            int_quantise_act(act, b + (size_t)t * k + k0, len, bs, t, N);
+        for (mi = 0; mi < m; mi++, w += row_bytes) {
+            float acc[4] = { 0.0f };
+            switch (dtype) {
+            case CMOL_DTYPE_Q5_0: int_row_q5_0((const q5_0_block_t *)w, act, nb, acc, N); break;
+            case CMOL_DTYPE_Q8_0: int_row_q8_0((const q8_0_block_t *)w, act, nb, acc, N); break;
+            case CMOL_DTYPE_Q4_K: int_row_q4_k((const q4_k_block_t *)w, act, nb, acc, N); break;
+            case CMOL_DTYPE_Q6_K: int_row_q6_k((const q6_k_block_t *)w, act, nb, acc, N); break;
+            default: break;
+            }
+            EACH_TOKEN(t, N) out[(size_t)t * m + mi] += acc[t];
+        }
+    }
 }
 
 void cmol_matmul_int(float *out, const void *a, const float *b,
                       int m, int k, int n, cmol_dtype_t dtype) {
-    size_t    bsz, row_bytes;
-    int       bs = block_params(dtype, &bsz);
+    float     d[INT_CHUNK / 32];
+    int16_t   sums[INT_CHUNK / 16], q[INT_CHUNK];
     int_act_t act;
-    int       k0, mi;
+    act.d = d; act.sums = sums; act.q = q;
+    if (n != 1 || !is_quantised(dtype)) cmol_matmul_scalar(out, a, b, m, k, n, dtype);
+    else int_matmul(out, a, b, m, k, dtype, &act, INT_CHUNK, 1);
+}
 
-    if (n != 1 || bs <= 1) {
-        cmol_matmul_scalar(out, a, b, m, k, n, dtype);
-        return;
-    }
-
-    row_bytes = (size_t)(k / bs) * bsz;
-    k -= k % bs;
-    for (mi = 0; mi < m; mi++) out[mi] = 0.0f;
-
-    for (k0 = 0; k0 < k; k0 += INT_CHUNK) {
-        int            len = k - k0 < INT_CHUNK ? k - k0 : INT_CHUNK;
-        int            nb  = len / bs;
-        const uint8_t *w   = (const uint8_t *)a + (size_t)(k0 / bs) * bsz;
-
-        int_quantise_act(&act, b + k0, len, bs);
-        for (mi = 0; mi < m; mi++, w += row_bytes) {
-            switch (dtype) {
-            case CMOL_DTYPE_Q5_0:
-                out[mi] += int_row_q5_0((const q5_0_block_t *)w, &act, nb); break;
-            case CMOL_DTYPE_Q8_0:
-                out[mi] += int_row_q8_0((const q8_0_block_t *)w, &act, nb); break;
-            case CMOL_DTYPE_Q4_K:
-                out[mi] += int_row_q4_k((const q4_k_block_t *)w, &act, nb); break;
-            case CMOL_DTYPE_Q6_K:
-                out[mi] += int_row_q6_k((const q6_k_block_t *)w, &act, nb); break;
-            default: break;
-            }
-        }
-    }
+void cmol_matmul4_int(float *out, const void *a, const float *b,
+                       int m, int k, cmol_dtype_t dtype) {
+    float     d[4 * INT_CHUNK4 / 32];
+    int16_t   sums[4 * INT_CHUNK4 / 16], q[4 * INT_CHUNK4];
+    int_act_t act;
+    act.d = d; act.sums = sums; act.q = q;
+    int_matmul(out, a, b, m, k, dtype, &act, INT_CHUNK4, 4);
 }
 
 /* =========================================================================
@@ -909,8 +960,9 @@ static void matmul_neon_f32(float *out, const void *a, const float *b,
  * per call, then every weight row is an int8 dot product.  The activation is
  * processed in chunks so its buffer stays small and on the stack.
  *
- * The row functions are generated twice from one macro body because SDOT needs
- * a per-function target attribute; everything else is shared baseline NEON.
+ * The row functions come from one macro body: with and without SDOT, which needs
+ * a per-function target attribute, and for N = 1 or 4 tokens at once.  Four
+ * tokens share the unpacking of the weights.
  * ====================================================================== */
 
 /* Activation values per pass; multiple of 256.  Rows longer than this are read
@@ -923,12 +975,15 @@ static void matmul_neon_f32(float *out, const void *a, const float *b,
 #else
 #  define NEON_CHUNK 2048
 #endif
-typedef char chk_neon_chunk[(NEON_CHUNK > 0 && NEON_CHUNK % 256 == 0) ? 1 : -1];
+/* The same for four tokens at once, per token. */
+#define NEON_CHUNK4 (NEON_CHUNK > 2048 ? NEON_CHUNK / 2 : NEON_CHUNK)
+typedef char chk_neon_chunk[(NEON_CHUNK > 0 && NEON_CHUNK % 256 == 0 &&
+                             NEON_CHUNK4 % 256 == 0) ? 1 : -1];
 
 typedef struct {
-    float   d[NEON_CHUNK / 32];     /* scale per 32 (Q5_0/Q8_0) or 256 values */
-    int16_t sums[NEON_CHUNK / 16];  /* sum of each 16 values (Q4_K/Q6_K only) */
-    int8_t  q[NEON_CHUNK];
+    float   *d;     /* scale per 32 (Q5_0/Q8_0) or 256 values */
+    int16_t *sums;  /* sum of each 16 values (Q4_K/Q6_K only) */
+    int8_t  *q;
 } neon_act_t;
 
 static inline int32_t neon_hsum_s32(int32x4_t v) {
@@ -982,7 +1037,7 @@ static inline int32x4_t neon_round_s32(float32x4_t v) {
 }
 
 /* Quantise `len` floats to int8, one symmetric scale per `bs` values. */
-static void neon_quantise_act(neon_act_t *act, const float *x, int len, int bs) {
+static void neon_quantise_act(const neon_act_t *act, const float *x, int len, int bs) {
     int i, j;
     for (i = 0; i < len; i += bs) {
         float32x4_t mx = vdupq_n_f32(0.0f);
@@ -1026,117 +1081,136 @@ static inline int32x4_t neon_dot_mull(int32x4_t acc, int8x16_t a, int8x16_t b) {
     return vpadalq_s16(acc, vmull_s8(vget_high_s8(a), vget_high_s8(b)));
 }
 
-#define NEON_DEFINE_INT_KERNEL(SUFFIX, TARGET, DOT)                            \
+#define NEON_DEFINE_INT_KERNEL(SUFFIX, TARGET, DOT, N, CHUNK)                  \
                                                                                \
-TARGET static float neon_row_q8_0_##SUFFIX(const q8_0_block_t *w,              \
-                                           const neon_act_t *act, int nb) {    \
-    float32x4_t acc = vdupq_n_f32(0.0f);                                       \
-    int i;                                                                     \
+TARGET static void neon_row_q8_0_##SUFFIX(const q8_0_block_t *w,               \
+                                const neon_act_t *act, int nb, float *out) {   \
+    float32x4_t acc[N];                                                        \
+    int i, t;                                                                  \
+    EACH_TOKEN(t, N) acc[t] = vdupq_n_f32(0.0f);                               \
     for (i = 0; i < nb; i++) {                                                 \
-        const int8_t *x = act->q + i * 32;                                     \
-        int32x4_t s = vdupq_n_s32(0);                                          \
-        s = DOT(s, vld1q_s8(w[i].qs),      vld1q_s8(x));                       \
-        s = DOT(s, vld1q_s8(w[i].qs + 16), vld1q_s8(x + 16));                  \
-        acc = vmlaq_n_f32(acc, vcvtq_f32_s32(s), neon_f16(w[i].d) * act->d[i]);\
+        int8x16_t w0 = vld1q_s8(w[i].qs), w1 = vld1q_s8(w[i].qs + 16);         \
+        float     d  = neon_f16(w[i].d);                                       \
+        EACH_TOKEN(t, N) {                                                     \
+            const int8_t *x = act[t].q + i * 32;                               \
+            int32x4_t s = vdupq_n_s32(0);                                      \
+            s = DOT(s, w0, vld1q_s8(x));                                       \
+            s = DOT(s, w1, vld1q_s8(x + 16));                                  \
+            acc[t] = vmlaq_n_f32(acc[t], vcvtq_f32_s32(s), d * act[t].d[i]);   \
+        }                                                                      \
     }                                                                          \
-    return neon_hsum_f32(acc);                                                 \
+    EACH_TOKEN(t, N) out[t] = neon_hsum_f32(acc[t]);                           \
 }                                                                              \
                                                                                \
-TARGET static float neon_row_q5_0_##SUFFIX(const q5_0_block_t *w,              \
-                                           const neon_act_t *act, int nb) {    \
+TARGET static void neon_row_q5_0_##SUFFIX(const q5_0_block_t *w,               \
+                                const neon_act_t *act, int nb, float *out) {   \
     const uint8x16_t m4 = vdupq_n_u8(0x0F);                                    \
-    float32x4_t acc = vdupq_n_f32(0.0f);                                       \
-    int i;                                                                     \
+    float32x4_t acc[N];                                                        \
+    int i, t;                                                                  \
+    EACH_TOKEN(t, N) acc[t] = vdupq_n_f32(0.0f);                               \
     for (i = 0; i < nb; i++) {                                                 \
-        const int8_t  *x  = act->q + i * 32;                                   \
         const uint8_t *qh = w[i].qh;                                           \
         uint8x16_t     q  = vreinterpretq_u8_s8(vld1q_s8(w[i].qs));            \
-        int32x4_t      s  = vdupq_n_s32(0);                                    \
-        s = DOT(s, neon_q5_0_unpack(vandq_u8(q, m4),    qh[0], qh[1]),         \
-                vld1q_s8(x));                                                  \
-        s = DOT(s, neon_q5_0_unpack(vshrq_n_u8(q, 4),   qh[2], qh[3]),         \
-                vld1q_s8(x + 16));                                             \
-        acc = vmlaq_n_f32(acc, vcvtq_f32_s32(s), neon_f16(w[i].d) * act->d[i]);\
+        int8x16_t      w0 = neon_q5_0_unpack(vandq_u8(q, m4),  qh[0], qh[1]);  \
+        int8x16_t      w1 = neon_q5_0_unpack(vshrq_n_u8(q, 4), qh[2], qh[3]);  \
+        float          d  = neon_f16(w[i].d);                                  \
+        EACH_TOKEN(t, N) {                                                     \
+            const int8_t *x = act[t].q + i * 32;                               \
+            int32x4_t s = vdupq_n_s32(0);                                      \
+            s = DOT(s, w0, vld1q_s8(x));                                       \
+            s = DOT(s, w1, vld1q_s8(x + 16));                                  \
+            acc[t] = vmlaq_n_f32(acc[t], vcvtq_f32_s32(s), d * act[t].d[i]);   \
+        }                                                                      \
     }                                                                          \
-    return neon_hsum_f32(acc);                                                 \
+    EACH_TOKEN(t, N) out[t] = neon_hsum_f32(acc[t]);                           \
 }                                                                              \
                                                                                \
-TARGET static float neon_row_q4_k_##SUFFIX(const q4_k_block_t *w,              \
-                                           const neon_act_t *act, int nb) {    \
+TARGET static void neon_row_q4_k_##SUFFIX(const q4_k_block_t *w,               \
+                                const neon_act_t *act, int nb, float *out) {   \
     const uint8x16_t m4 = vdupq_n_u8(0x0F);                                    \
-    float acc = 0.0f;                                                          \
-    int i, p;                                                                  \
+    int i, p, t;                                                               \
+    EACH_TOKEN(t, N) out[t] = 0.0f;                                            \
     for (i = 0; i < nb; i++) {                                                 \
-        const int8_t *x   = act->q + i * 256;                                  \
-        int32x4_t     dot = vdupq_n_s32(0), min;                               \
-        uint8_t       sm[16];                                                  \
-        int16x8_t     mn, run;                                                 \
+        int32x4_t dot[N];                                                      \
+        uint8_t   sm[16];                                                      \
+        int16x8_t mn;                                                          \
+        float     d = neon_f16(w[i].d), dmin = neon_f16(w[i].dmin);            \
         q4k_get_scales_mins(w[i].scales, sm);                                  \
-        mn  = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(sm + 8)));                \
-        run = neon_pair_sums(act->sums + i * 16);                              \
-        min = vmull_s16(vget_low_s16(mn), vget_low_s16(run));                  \
-        min = vmlal_s16(min, vget_high_s16(mn), vget_high_s16(run));           \
-        for (p = 0; p < 4; p++, x += 64) {                                     \
+        mn = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(sm + 8)));                 \
+        EACH_TOKEN(t, N) dot[t] = vdupq_n_s32(0);                              \
+        for (p = 0; p < 4; p++) {                                              \
             uint8x16_t q0 = vld1q_u8(w[i].qs + p * 32);                        \
             uint8x16_t q1 = vld1q_u8(w[i].qs + p * 32 + 16);                   \
-            int32x4_t  lo = vdupq_n_s32(0), hi = lo;                           \
-            lo = DOT(lo, vreinterpretq_s8_u8(vandq_u8(q0, m4)), vld1q_s8(x));  \
-            lo = DOT(lo, vreinterpretq_s8_u8(vandq_u8(q1, m4)),                \
-                     vld1q_s8(x + 16));                                        \
-            hi = DOT(hi, vreinterpretq_s8_u8(vshrq_n_u8(q0, 4)),               \
-                     vld1q_s8(x + 32));                                        \
-            hi = DOT(hi, vreinterpretq_s8_u8(vshrq_n_u8(q1, 4)),               \
-                     vld1q_s8(x + 48));                                        \
-            dot = vmlaq_n_s32(dot, lo, sm[2 * p]);                             \
-            dot = vmlaq_n_s32(dot, hi, sm[2 * p + 1]);                         \
+            int8x16_t  w0 = vreinterpretq_s8_u8(vandq_u8(q0, m4));             \
+            int8x16_t  w1 = vreinterpretq_s8_u8(vandq_u8(q1, m4));             \
+            int8x16_t  w2 = vreinterpretq_s8_u8(vshrq_n_u8(q0, 4));            \
+            int8x16_t  w3 = vreinterpretq_s8_u8(vshrq_n_u8(q1, 4));            \
+            EACH_TOKEN(t, N) {                                                 \
+                const int8_t *x = act[t].q + i * 256 + p * 64;                 \
+                int32x4_t lo = vdupq_n_s32(0), hi = lo;                        \
+                lo = DOT(lo, w0, vld1q_s8(x));                                 \
+                lo = DOT(lo, w1, vld1q_s8(x + 16));                            \
+                hi = DOT(hi, w2, vld1q_s8(x + 32));                            \
+                hi = DOT(hi, w3, vld1q_s8(x + 48));                            \
+                dot[t] = vmlaq_n_s32(dot[t], lo, sm[2 * p]);                   \
+                dot[t] = vmlaq_n_s32(dot[t], hi, sm[2 * p + 1]);               \
+            }                                                                  \
         }                                                                      \
-        acc += act->d[i] * (neon_f16(w[i].d) * (float)neon_hsum_s32(dot)       \
-                            - neon_f16(w[i].dmin) * (float)neon_hsum_s32(min));\
+        EACH_TOKEN(t, N) {                                                     \
+            int16x8_t run = neon_pair_sums(act[t].sums + i * 16);              \
+            int32x4_t min = vmull_s16(vget_low_s16(mn), vget_low_s16(run));    \
+            min = vmlal_s16(min, vget_high_s16(mn), vget_high_s16(run));       \
+            out[t] += act[t].d[i] * (d * (float)neon_hsum_s32(dot[t])          \
+                                     - dmin * (float)neon_hsum_s32(min));      \
+        }                                                                      \
     }                                                                          \
-    return acc;                                                                \
 }                                                                              \
                                                                                \
-TARGET static float neon_row_q6_k_##SUFFIX(const q6_k_block_t *w,              \
-                                           const neon_act_t *act, int nb) {    \
+TARGET static void neon_row_q6_k_##SUFFIX(const q6_k_block_t *w,               \
+                                const neon_act_t *act, int nb, float *out) {   \
     const uint8x16_t m4 = vdupq_n_u8(0x0F), m2 = vdupq_n_u8(0x30);             \
     const int32x4_t  z  = vdupq_n_s32(0);                                      \
-    float acc = 0.0f;                                                          \
-    int i, h, j;                                                               \
+    int i, h, j, t;                                                            \
+    EACH_TOKEN(t, N) out[t] = 0.0f;                                            \
     for (i = 0; i < nb; i++) {                                                 \
-        const int8_t *x   = act->q + i * 256;                                  \
-        const int8_t *sc  = w[i].scales;                                       \
-        int32x4_t     dot = z;                                                 \
+        const int8_t *sc = w[i].scales;                                        \
+        int8x16_t     scales = vld1q_s8(sc);                                   \
+        float         d  = neon_f16(w[i].d);                                   \
+        int           at = i * 256;                                            \
+        int32x4_t     dot[N];                                                  \
+        EACH_TOKEN(t, N) dot[t] = z;                                           \
         /* Each half: 64 ql + 32 qh bytes -> 128 values (see dequant). */      \
         for (h = 0; h < 2; h++) {                                              \
-            for (j = 0; j < 2; j++, x += 16, sc++) {                           \
+            for (j = 0; j < 2; j++, at += 16, sc++) {                          \
                 uint8x16_t qh = vld1q_u8(w[i].qh + h * 32 + j * 16);           \
                 uint8x16_t l0 = vld1q_u8(w[i].ql + h * 64 + j * 16);           \
                 uint8x16_t l1 = vld1q_u8(w[i].ql + h * 64 + j * 16 + 32);      \
-                uint8x16_t v0 = vorrq_u8(vandq_u8(l0, m4),                     \
-                                         vandq_u8(vshlq_n_u8(qh, 4), m2));     \
-                uint8x16_t v1 = vorrq_u8(vandq_u8(l1, m4),                     \
-                                         vandq_u8(vshlq_n_u8(qh, 2), m2));     \
-                uint8x16_t v2 = vorrq_u8(vshrq_n_u8(l0, 4), vandq_u8(qh, m2)); \
-                uint8x16_t v3 = vorrq_u8(vshrq_n_u8(l1, 4),                    \
-                                         vandq_u8(vshrq_n_u8(qh, 2), m2));     \
-                dot = vmlaq_n_s32(dot, DOT(z, vreinterpretq_s8_u8(v0),         \
-                                           vld1q_s8(x)),      sc[0]);          \
-                dot = vmlaq_n_s32(dot, DOT(z, vreinterpretq_s8_u8(v1),         \
-                                           vld1q_s8(x + 32)), sc[2]);          \
-                dot = vmlaq_n_s32(dot, DOT(z, vreinterpretq_s8_u8(v2),         \
-                                           vld1q_s8(x + 64)), sc[4]);          \
-                dot = vmlaq_n_s32(dot, DOT(z, vreinterpretq_s8_u8(v3),         \
-                                           vld1q_s8(x + 96)), sc[6]);          \
+                int8x16_t  w0 = vreinterpretq_s8_u8(vorrq_u8(                  \
+                    vandq_u8(l0, m4), vandq_u8(vshlq_n_u8(qh, 4), m2)));       \
+                int8x16_t  w1 = vreinterpretq_s8_u8(vorrq_u8(                  \
+                    vandq_u8(l1, m4), vandq_u8(vshlq_n_u8(qh, 2), m2)));       \
+                int8x16_t  w2 = vreinterpretq_s8_u8(vorrq_u8(                  \
+                    vshrq_n_u8(l0, 4), vandq_u8(qh, m2)));                     \
+                int8x16_t  w3 = vreinterpretq_s8_u8(vorrq_u8(                  \
+                    vshrq_n_u8(l1, 4), vandq_u8(vshrq_n_u8(qh, 2), m2)));      \
+                EACH_TOKEN(t, N) {                                             \
+                    const int8_t *x = act[t].q + at;                           \
+                    int32x4_t     s = dot[t];                                  \
+                    s = vmlaq_n_s32(s, DOT(z, w0, vld1q_s8(x)),      sc[0]);   \
+                    s = vmlaq_n_s32(s, DOT(z, w1, vld1q_s8(x + 32)), sc[2]);   \
+                    s = vmlaq_n_s32(s, DOT(z, w2, vld1q_s8(x + 64)), sc[4]);   \
+                    s = vmlaq_n_s32(s, DOT(z, w3, vld1q_s8(x + 96)), sc[6]);   \
+                    dot[t] = s;                                                \
+                }                                                              \
             }                                                                  \
-            x += 96; sc += 6;                                                  \
+            at += 96; sc += 6;                                                 \
         }                                                                      \
         /* Values are stored +32; remove the bias via the sums. */             \
-        acc += act->d[i] * neon_f16(w[i].d)                                    \
-             * (float)(neon_hsum_s32(dot)                                      \
-                       - 32 * neon_dot_s8_s16(vld1q_s8(w[i].scales),           \
-                                              act->sums + i * 16));            \
+        EACH_TOKEN(t, N)                                                       \
+            out[t] += act[t].d[i] * d                                          \
+                * (float)(neon_hsum_s32(dot[t])                                \
+                          - 32 * neon_dot_s8_s16(scales, act[t].sums + i * 16));\
     }                                                                          \
-    return acc;                                                                \
 }                                                                              \
                                                                                \
 TARGET static void neon_matmul_int_##SUFFIX(float *out, const void *a,         \
@@ -1145,49 +1219,53 @@ TARGET static void neon_matmul_int_##SUFFIX(float *out, const void *a,         \
     size_t     bsz;                                                            \
     int        bs = block_params(dtype, &bsz);                                 \
     size_t     row_bytes = (size_t)(k / bs) * bsz;                             \
-    neon_act_t act;                                                            \
-    int        k0, mi;                                                         \
+    float      d[N][CHUNK / 32];                                               \
+    int16_t    sums[N][CHUNK / 16];                                            \
+    int8_t     q[N][CHUNK];                                                    \
+    neon_act_t act[N];                                                         \
+    int        used = k - k % bs, k0, mi, t;                                   \
                                                                                \
-    k -= k % bs;                                                               \
-    for (mi = 0; mi < m; mi++) out[mi] = 0.0f;                                 \
+    EACH_TOKEN(t, N) {                                                         \
+        act[t].d = d[t]; act[t].sums = sums[t]; act[t].q = q[t];               \
+    }                                                                          \
+    for (mi = 0; mi < m * N; mi++) out[mi] = 0.0f;                             \
                                                                                \
-    for (k0 = 0; k0 < k; k0 += NEON_CHUNK) {                                   \
-        int            len = k - k0 < NEON_CHUNK ? k - k0 : NEON_CHUNK;        \
+    for (k0 = 0; k0 < used; k0 += CHUNK) {                                     \
+        int            len = used - k0 < CHUNK ? used - k0 : CHUNK;            \
         int            nb  = len / bs;                                         \
         const uint8_t *w   = (const uint8_t *)a + (size_t)(k0 / bs) * bsz;     \
                                                                                \
-        neon_quantise_act(&act, b + k0, len, bs);                              \
+        EACH_TOKEN(t, N)                                                       \
+            neon_quantise_act(&act[t], b + (size_t)t * k + k0, len, bs);       \
         for (mi = 0; mi < m; mi++, w += row_bytes) {                           \
+            float sum[N];                                                      \
             switch (dtype) {                                                   \
             case CMOL_DTYPE_Q5_0:                                              \
-                out[mi] += neon_row_q5_0_##SUFFIX((const q5_0_block_t *)w,     \
-                                                  &act, nb); break;            \
+                neon_row_q5_0_##SUFFIX((const q5_0_block_t *)w, act, nb, sum); break;\
             case CMOL_DTYPE_Q8_0:                                              \
-                out[mi] += neon_row_q8_0_##SUFFIX((const q8_0_block_t *)w,     \
-                                                  &act, nb); break;            \
+                neon_row_q8_0_##SUFFIX((const q8_0_block_t *)w, act, nb, sum); break;\
             case CMOL_DTYPE_Q4_K:                                              \
-                out[mi] += neon_row_q4_k_##SUFFIX((const q4_k_block_t *)w,     \
-                                                  &act, nb); break;            \
-            case CMOL_DTYPE_Q6_K:                                              \
-                out[mi] += neon_row_q6_k_##SUFFIX((const q6_k_block_t *)w,     \
-                                                  &act, nb); break;            \
-            default: break;                                                    \
+                neon_row_q4_k_##SUFFIX((const q4_k_block_t *)w, act, nb, sum); break;\
+            default:                                                           \
+                neon_row_q6_k_##SUFFIX((const q6_k_block_t *)w, act, nb, sum); break;\
             }                                                                  \
+            EACH_TOKEN(t, N) out[(size_t)t * m + mi] += sum[t];                \
         }                                                                      \
     }                                                                          \
 }
 
-NEON_DEFINE_INT_KERNEL(mull, , neon_dot_mull)
-
-static inline int neon_use_int(int n, cmol_dtype_t dtype) {
-    return n == 1 && (dtype == CMOL_DTYPE_Q5_0 || dtype == CMOL_DTYPE_Q8_0 ||
-                      dtype == CMOL_DTYPE_Q4_K || dtype == CMOL_DTYPE_Q6_K);
-}
+NEON_DEFINE_INT_KERNEL(mull,  , neon_dot_mull, 1, NEON_CHUNK)
+NEON_DEFINE_INT_KERNEL(mull4, , neon_dot_mull, 4, NEON_CHUNK4)
 
 void cmol_matmul_neon(float *out, const void *a, const float *b,
                        int m, int k, int n, cmol_dtype_t dtype) {
-    if (neon_use_int(n, dtype)) neon_matmul_int_mull(out, a, b, m, k, dtype);
+    if (n == 1 && is_quantised(dtype)) neon_matmul_int_mull(out, a, b, m, k, dtype);
     else                        matmul_neon_f32(out, a, b, m, k, n, dtype);
+}
+
+void cmol_matmul4_neon(float *out, const void *a, const float *b,
+                        int m, int k, cmol_dtype_t dtype) {
+    neon_matmul_int_mull4(out, a, b, m, k, dtype);
 }
 
 #if defined(__aarch64__)
@@ -1202,17 +1280,33 @@ void cmol_matmul_neon(float *out, const void *a, const float *b,
 #  define NEON_TARGET_DOTPROD __attribute__((target("arch=armv8.2-a+dotprod")))
 #endif
 
-NEON_DEFINE_INT_KERNEL(sdot, NEON_TARGET_DOTPROD, vdotq_s32)
+NEON_DEFINE_INT_KERNEL(sdot,  NEON_TARGET_DOTPROD, vdotq_s32, 1, NEON_CHUNK)
+NEON_DEFINE_INT_KERNEL(sdot4, NEON_TARGET_DOTPROD, vdotq_s32, 4, NEON_CHUNK4)
 
 void cmol_matmul_neon_dotprod(float *out, const void *a, const float *b,
                                int m, int k, int n, cmol_dtype_t dtype) {
-    if (neon_use_int(n, dtype)) neon_matmul_int_sdot(out, a, b, m, k, dtype);
+    if (n == 1 && is_quantised(dtype)) neon_matmul_int_sdot(out, a, b, m, k, dtype);
     else                        matmul_neon_f32(out, a, b, m, k, n, dtype);
+}
+
+void cmol_matmul4_neon_dotprod(float *out, const void *a, const float *b,
+                                int m, int k, cmol_dtype_t dtype) {
+    neon_matmul_int_sdot4(out, a, b, m, k, dtype);
 }
 
 #endif /* __aarch64__ */
 
 #endif /* ARM_NEON */
+
+void cmol_matmul_tokens(const cmol_kernels_t *kn, float *out, const void *a,
+                        const float *b, int m, int k, int n, cmol_dtype_t dtype) {
+    int t = 0;
+    if (kn->matmul4 && is_quantised(dtype))
+        for (; t + 4 <= n; t += 4)
+            kn->matmul4(out + (size_t)t * m, a, b + (size_t)t * k, m, k, dtype);
+    for (; t < n; t++)
+        kn->matmul(out + (size_t)t * m, a, b + (size_t)t * k, m, k, 1, dtype);
+}
 
 /* =========================================================================
  * cmol_kernels_select
@@ -1224,6 +1318,7 @@ void cmol_matmul_neon_dotprod(float *out, const void *a, const float *b,
 cmol_kernels_t cmol_kernels_select(void) {
     cmol_kernels_t kn;
     cmol_cpu_t     cpu = cmol_detect_cpu();
+    kn.matmul4 = NULL;
 
 #if defined(__x86_64__) || defined(_M_X64)
     if (cpu.avx512f) {
@@ -1242,19 +1337,22 @@ cmol_kernels_t cmol_kernels_select(void) {
     if (cpu.neon) {
 #if defined(__aarch64__)
         if (cpu.dotprod) {
-            kn.matmul = cmol_matmul_neon_dotprod;
-            kn.name   = "neon-dotprod";
+            kn.matmul  = cmol_matmul_neon_dotprod;
+            kn.matmul4 = cmol_matmul4_neon_dotprod;
+            kn.name    = "neon-dotprod";
             return kn;
         }
 #endif
-        kn.matmul = cmol_matmul_neon;
-        kn.name   = "neon";
+        kn.matmul  = cmol_matmul_neon;
+        kn.matmul4 = cmol_matmul4_neon;
+        kn.name    = "neon";
         return kn;
     }
 #endif
 
     (void)cpu;
-    kn.matmul = cmol_matmul_int;
-    kn.name   = INT_KERNEL_NAME;
+    kn.matmul  = cmol_matmul_int;
+    kn.matmul4 = INT_MATMUL4;
+    kn.name    = INT_KERNEL_NAME;
     return kn;
 }

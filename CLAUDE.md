@@ -106,6 +106,15 @@ scalar/AVX kernels.
 `neon-dotprod` (SDOT: Apple Silicon, RPi 5) and `neon` (RPi 3/4) agree up to float rounding.
 Each kernel uses `__attribute__((target(...)))` — no global `-march` required at compile time.
 
+### Reading prompts four tokens at a time
+
+- `kn->matmul4`: four activations share the unpacking of the weights. More at once gains nothing on an
+  M1. NULL where it doesn't pay (x86, portable `int`); then `prefill_chunk` becomes 1
+- Row functions have one body for N = 1 and 4 (macro in NEON, `INT_ROW` inline for `int`), so results are
+  identical. Change both at once, and time N = 1 too: that is the reply speed
+- `cmol_matmul_tokens()` stores tokens one after the other, unlike `matmul`'s `n` (columns)
+- Tokens of a batch write all their K/V first; each then attends only up to its own position
+
 ### SmolLM3 Features
 
 - **NoPE**: `no_rope_layer_interval > 0` → skip RoPE when `(layer+1) % interval == 0`;
@@ -172,7 +181,7 @@ Loading (`api.c`): `cmol_load()` (mmap) and `cmol_load_buffer()` (caller's memor
 
 Generation: `cmol_generate()` is a loop over `cmol_begin()` + `cmol_step()`; state is in `session->gen`.
 1. `cmol_begin()`: encode the prompt → `session->token_buf`, copy params, seed RNG and repeat window. No inference. Prompt too long → `CMOL_ERR_CTX_FULL`
-2. `cmol_step()`: at most one forward pass. Prompt tokens use `cmol_model_prefill()` (no logits) except the last; then forward the pending token and sample the next
+2. `cmol_step()`: at most one forward pass. Prompt tokens use `cmol_model_prefill()` (no logits, up to `prefill_chunk` at once) except the last; then forward the pending token and sample the next
 3. Done on a stop token, `max_new_tokens` (0 = read the prompt only) or full context
 - `gen.pending`: sampled and returned, but not in the KV cache yet. After a cut-short reply the next `cmol_begin()` puts it in front of the prompt. Stop tokens never become pending; `cmol_format_chatml_turn()` writes `<|im_end|>`
 - `cmol_session_rewind()` lowers `kvcache.n_tokens`, ends the run and drops `pending`
@@ -206,7 +215,7 @@ Generation: `cmol_generate()` is a loop over `cmol_begin()` + `cmol_step()`; sta
 
 Arena size per session:
 - KV cache: `2 × n_layers × max_ctx × n_kv_heads × d_head × 4` bytes
-- Scratch: `cmol_scratch_floats() × 4` bytes
+- Scratch: `cmol_scratch_floats() × 4` bytes (grows with `prefill_chunk`)
 - Token buf: `max_ctx × 4` bytes
 
 ## Design Constraints
