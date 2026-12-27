@@ -65,6 +65,10 @@ def _load_library():
         ("cmol_chat_rewind", i, [ptr, i]),
         ("cmol_chat_save_file", i, [ptr, s]),
         ("cmol_chat_load_file", i, [ptr, s]),
+        ("cmol_chat_call_grammar", i, [ptr, s, s, C.c_size_t, s, C.c_size_t]),
+        ("cmol_session_constrain", i, [ptr, ptr, s]),
+        ("cmol_grammar_compile", ptr, [s, s, s, s, C.c_size_t, s, C.c_size_t]),
+        ("cmol_grammar_match", i, [ptr, s]),
     ]:
         getattr(lib, fn).restype = res
         getattr(lib, fn).argtypes = args
@@ -72,6 +76,19 @@ def _load_library():
 
 
 _lib = _load_library()
+
+
+class Grammar:
+    """A GBNF grammar, for Chat.reply(grammar=...).  Needs no model."""
+    def __init__(self, rules, size=65536):
+        self._buf, msg = C.create_string_buffer(size), C.create_string_buffer(200)
+        self._ptr = _lib.cmol_grammar_compile(rules.encode(), None, None, self._buf, size, msg, len(msg))
+        if not self._ptr:
+            raise ValueError("grammar: " + msg.value.decode(errors="replace"))
+
+    def match(self, text):
+        """2 = matches, 1 = could be the start of a match, 0 = neither."""
+        return _lib.cmol_grammar_match(self._ptr, text.encode())
 
 
 def _check(code):
@@ -104,9 +121,10 @@ class Model:
 class Chat:
     def __init__(self, model, system=None, tools=None, think_limit=-1, max_tokens=256,
                  temperature=0.8, top_p=0.95, top_k=40, seed=0, repeat_penalty=1.0,
-                 buffer_size=16384, format=None):
+                 buffer_size=16384, format=None, call_grammar=None):
         """format: {field: text or None}, changes to the model's own chat format.
-        The fields are those of cmol_chat_format_t in cmol_chat.h."""
+        The fields are those of cmol_chat_format_t in cmol_chat.h.
+        call_grammar: GBNF for one tool call, e.g. from call_grammar(tools)."""
         self.model = model
         self.params = _Params(temperature, top_p, top_k, max_tokens, seed, repeat_penalty, 64)
         self.tokens = 0
@@ -119,6 +137,12 @@ class Chat:
         _check(_lib.cmol_chat_init(self._chat, model._ptr, self._session, self._format,
                                    self._buf, buffer_size))
         self.think_limit(think_limit)
+        if call_grammar:
+            self._grammar, msg = C.create_string_buffer(65536), C.create_string_buffer(200)
+            if _lib.cmol_chat_call_grammar(self._chat, call_grammar.encode(), self._grammar,
+                                           len(self._grammar), msg, len(msg)) < 0:
+                self.close()
+                raise ValueError("grammar: " + msg.value.decode(errors="replace"))
         described = "\n".join(json.dumps(t, ensure_ascii=False) for t in tools or [])
         _check(_lib.cmol_chat_system(self._chat, (system or "").encode(), described.encode()))
 
@@ -136,14 +160,16 @@ class Chat:
     def pending(self):
         return bool(_lib.cmol_chat_pending(self._chat))
 
-    def reply(self, max_tokens=None):
+    def reply(self, max_tokens=None, grammar=None):
         """Yield (kind, text) for the queued messages.  CALL text is a complete call;
-        TEXT and THINK are fragments.  self.tokens counts what was generated."""
+        TEXT and THINK are fragments.  self.tokens counts what was generated.
+        grammar: a Grammar the whole reply has to match; needs think_limit=0."""
         params = _Params.from_buffer_copy(self.params)
         if max_tokens is not None:
             params.max_new_tokens = max_tokens
         self.tokens = 0
         _check(_lib.cmol_chat_begin(self._chat, params))
+        _check(_lib.cmol_session_constrain(self._session, grammar and grammar._ptr, None))
         piece, partial = _Piece(), b""
         partial_kind = 0
         while _check(_lib.cmol_chat_step(self._chat, piece)):
@@ -188,6 +214,76 @@ class Chat:
         if self._session:
             _lib.cmol_session_release(self._session)
             self._session = None
+
+
+def call_grammar(tools):
+    """GBNF that matches one call of any of these tools, from their JSON schemas.
+
+    Arguments come in the order of the schema; optional ones may be left out.  Knows
+    type, enum, const, properties, required and items.  Anything else, such as minimum
+    or pattern, is ignored, and a schema without a known type allows any JSON value."""
+    rules = {
+        "value": 'object | array | string | number | "true" | "false" | "null"',
+        "object": '"{" sp (string ":" sp value ("," sp string ":" sp value)*)? sp "}"',
+        "array": '"[" sp (value ("," sp value)*)? sp "]"',
+        "string": r'''"\"" ([^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}))* "\""''',
+        "integer": '"-"? ("0" | [1-9] [0-9]{0,15})',
+        "number": 'integer ("." [0-9]{1,15})? ([eE] [-+]? [0-9]{1,3})?',
+        "boolean": '"true" | "false"',
+        "sp": '" "?',
+    }
+
+    def quote(value):
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+
+    def literal(value):
+        return quote(json.dumps(value, ensure_ascii=False))
+
+    def schema(s):
+        if "const" in s:
+            return literal(s["const"])
+        if s.get("enum"):
+            return "(" + " | ".join(literal(v) for v in s["enum"]) + ")"
+        kind = s.get("type")
+        if isinstance(kind, list):
+            return "(" + " | ".join(schema({**s, "type": k}) for k in kind) + ")"
+        if kind == "object" and "properties" in s:
+            return properties(s["properties"], s.get("required", []))
+        if kind == "array" and "items" in s:
+            item = schema(s["items"])
+            return f'("[" sp ({item} ("," sp {item})*)? sp "]")'
+        return {"null": '"null"'}.get(kind) or (kind if kind in rules and kind != "sp" else "value")
+
+    def properties(props, required):
+        """after = the rest once something has been written, so it needs a comma."""
+        first = after = '""'
+        for name, sub in reversed(list(props.items())):
+            pair = f"{literal(name)} \":\" sp {schema(sub)}"
+            rest = rule(after)
+            if name in required:
+                first, after = f"{pair} {rest}", f'"," sp {pair} {rest}'
+            else:
+                first, after = f"{pair} {rest} | {rule(first)}", f'"," sp {pair} {rest} | {rest}'
+        return f'("{{" sp {rule(first)} sp "}}")'
+
+    names = {}
+
+    def rule(body):
+        if body not in names:
+            names[body] = f"r{len(names)}"
+        return names[body]
+
+    calls = []
+    for tool in tools:
+        f = tool.get("function", tool)
+        args = properties(f.get("parameters", {}).get("properties", {}),
+                          f.get("parameters", {}).get("required", []))
+        calls.append(f'{quote(json.dumps(f["name"], ensure_ascii=False))} "," sp "\\"arguments\\":" sp {args}')
+    lines = ['root ::= "{" sp "\\"name\\":" sp (' + " | ".join(calls) + ') sp "}"']
+    lines += [f"{name} ::= {body}" for body, name in names.items()]
+    lines += [f"{name} ::= {body}" for name, body in rules.items()]
+    return "\n".join(lines) + "\n"
 
 
 def _custom_format(model, changes):

@@ -12,6 +12,7 @@
 #include "model.h"    /* cmol_model_forward  */
 #include "sampler.h"  /* cmol_sample, cmol_rng_seed */
 
+#include <math.h>     /* expf, INFINITY */
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -328,6 +329,7 @@ void cmol_session_release(cmol_session_t *s) {
 void cmol_session_reset(cmol_session_t *s) {
     if (!s) return;
     s->kvcache.n_tokens = 0;
+    s->grammar     = NULL;
     s->gen.active  = 0;
     s->gen.pending = -1;
     /* scratch intentionally not zeroed — overwritten on next forward pass */
@@ -340,6 +342,7 @@ int cmol_session_pos(const cmol_session_t *s) {
 cmol_err_t cmol_session_rewind(cmol_session_t *s, int pos) {
     if (!s || pos < 0 || pos > s->kvcache.n_tokens) return CMOL_ERR_ARGS;
     s->kvcache.n_tokens = pos; /* later entries are never read, only replaced */
+    s->grammar     = NULL;
     s->gen.active  = 0;
     s->gen.pending = -1;
     return CMOL_OK;
@@ -470,6 +473,93 @@ cmol_err_t cmol_begin(cmol_session_t *s, const char *prompt,
     return CMOL_OK;
 }
 
+cmol_err_t cmol_session_constrain(cmol_session_t *s, const cmol_grammar_t *g,
+                                  const char *so_far) {
+    if (!s) return CMOL_ERR_ARGS;
+    s->grammar = NULL;
+    if (!g) return CMOL_OK;
+    cmol_grammar_start(g, &s->gstate);
+    if (so_far && !cmol_grammar_read(g, &s->gstate, &s->gstate, so_far, 0))
+        return CMOL_ERR_ARGS;
+    s->grammar = g;
+    return CMOL_OK;
+}
+
+/* Does the session's grammar allow this token?  Updates the state if `keep`. */
+static int gen_allowed(cmol_session_t *s, int32_t id, int keep) {
+    const cmol_tokenizer_t *tok = &s->model->tokenizer;
+    const char             *text;
+    if (cmol_tokenizer_is_stop(tok, id)) return s->gstate.done;
+    text = id < tok->vocab_size ? cmol_tokenizer_decode_token(tok, id) : NULL;
+    if (!text || !*text) return 0;
+    return cmol_grammar_read(s->grammar, &s->gstate, keep ? &s->gstate : NULL,
+                             text, is_special(tok, id));
+}
+
+#define GREEDY_TRIES 32
+#define BEST_ROUNDS  4
+
+/*
+ * cmol_sample for a session with a grammar.  Usually one of the best tokens is
+ * allowed, and only those need checking.  If not, look at the next best a few
+ * times, then check the whole vocabulary.  That is fast where little is allowed,
+ * because most tokens fail on their first byte, but slow (0.2 s on an M1) inside
+ * a string, where one of the best nearly always fits.
+ * Returns -1 if nothing is allowed.
+ */
+static int32_t gen_sample_allowed(cmol_session_t *s, float *logits) {
+    const cmol_gen_params_t *p   = &s->gen.params;
+    const cmol_tokenizer_t  *tok = &s->model->tokenizer;
+    int          V = s->model->hparams.vocab_size, round, i, n, k = p->top_k;
+    token_prob_t best[CMOL_TOPK_BUF];
+    float        sum, r;
+
+    if (p->temperature == 0.0f)           k = GREEDY_TRIES;
+    else if (k <= 0 || k > CMOL_TOPK_BUF) k = CMOL_TOPK_BUF;
+
+    for (round = 0; round <= BEST_ROUNDS; round++) {
+        int found = 0, all = round == BEST_ROUNDS;
+        if (all) {
+            uint8_t first[32];
+            cmol_grammar_first(s->grammar, &s->gstate, first);
+            for (i = 0; i < V; i++) {
+                const char *text = i < tok->vocab_size ? cmol_tokenizer_decode_token(tok, i) : NULL;
+                uint8_t     b    = text ? (uint8_t)*text : 0;
+                int         stop = cmol_tokenizer_is_stop(tok, i);
+                if (logits[i] == -INFINITY) continue;
+                if ((!stop && !(first[b >> 3] >> (b & 7) & 1)) || !gen_allowed(s, i, 0))
+                    logits[i] = -INFINITY;
+            }
+        }
+        n = topk_select(logits, V, k, best);
+        qsort(best, (size_t)n, sizeof *best, cmp_prob_desc);
+        for (i = 0; i < n; i++) {
+            if (best[i].val == -INFINITY) break;
+            if (!all && !gen_allowed(s, best[i].idx, 0)) {
+                logits[best[i].idx] = -INFINITY;
+                continue;
+            }
+            if (p->temperature == 0.0f) return best[i].idx;
+            best[found++] = best[i];
+        }
+        if (!found) continue;
+
+        /* Temperature, top-p and choice, as in cmol_sample */
+        r = best[0].val;
+        for (i = 0, sum = 0.0f; i < found; i++)
+            sum += best[i].val = expf((best[i].val - r) / p->temperature);
+        if (p->top_p > 0.0f && p->top_p < 1.0f) {
+            float want = p->top_p * sum;
+            for (i = 0, sum = 0.0f; i < found && sum < want; i++) sum += best[i].val;
+            found = i;
+        }
+        r = rng_f32(s->gen.rng) * sum;
+        for (i = 0; i < found - 1 && r >= best[i].val; i++) r -= best[i].val;
+        return best[i].idx;
+    }
+    return -1;
+}
+
 int cmol_step(cmol_session_t *s, int32_t *token) {
     if (token) *token = -1;
     if (!s) return CMOL_ERR_ARGS;
@@ -500,6 +590,11 @@ int cmol_step(cmol_session_t *s, int32_t *token) {
             g->active = 0;
             return CMOL_STEP_DONE;
         }
+        if (s->grammar && s->gstate.n == 0) { /* complete: no need to ask */
+            g->active = 0;
+            if (token && m->tokenizer.n_stop > 0) *token = m->tokenizer.stop_ids[0];
+            return CMOL_STEP_DONE;
+        }
         next = g->pending;
     }
 
@@ -511,7 +606,13 @@ int cmol_step(cmol_session_t *s, int32_t *token) {
     if (g->params.repeat_penalty > 1.0f)
         cmol_apply_repeat_penalty(logits, m->hparams.vocab_size, g->repeat_buf,
                                   g->repeat_fill, g->params.repeat_penalty);
-    next = cmol_sample(logits, m->hparams.vocab_size, &g->params, g->rng);
+    if (s->grammar) {
+        next = gen_sample_allowed(s, logits);
+        if (next < 0) { g->active = 0; return CMOL_STEP_DONE; }
+        if (!cmol_tokenizer_is_stop(&m->tokenizer, next)) gen_allowed(s, next, 1);
+    } else {
+        next = cmol_sample(logits, m->hparams.vocab_size, &g->params, g->rng);
+    }
     if (token) *token = next;
 
     if (cmol_tokenizer_is_stop(&m->tokenizer, next)) {

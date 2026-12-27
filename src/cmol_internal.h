@@ -15,6 +15,7 @@
 #include <stddef.h>
 
 #include "../include/cmol.h"
+#include "grammar.h"
 #include "platform.h"
 
 /* =========================================================================
@@ -266,6 +267,8 @@ typedef struct {
 
 struct cmol_session {
     cmol_model_t   *model;
+    const cmol_grammar_t *grammar; /* what may be generated; NULL = anything */
+    cmol_grammar_state_t  gstate;
     cmol_kvcache_t  kvcache;
     float          *scratch;       /* activation scratch for one chunk    */
     size_t          scratch_size;  /* bytes allocated                     */

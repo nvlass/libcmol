@@ -23,6 +23,7 @@
 #include "model.c"   /* defines cmol__find_blk, cmol_rms_norm, cmol_rope_apply */
 #include "attn.c"    /* uses the above helpers; defines cmol_attn_forward       */
 #include "sampler.c"
+#include "grammar.c"
 #include "api.c"
 #include "save.c"
 #ifndef CMOL_NO_CHAT

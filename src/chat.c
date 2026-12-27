@@ -8,9 +8,7 @@
 #include "../include/cmol_chat.h"
 
 #include <stddef.h>
-#ifndef CMOL_NO_FILES
-#  include <stdio.h>
-#endif
+#include <stdio.h>
 #include <string.h>
 
 #define CHATML_TURNS                 \
@@ -526,6 +524,48 @@ static cmol_err_t stop_thinking(cmol_chat_t *c) {
     return err;
 }
 
+cmol_err_t cmol_chat_call_grammar(cmol_chat_t *c, const char *rules,
+                                  void *buf, size_t cap, char *msg, size_t msg_cap) {
+    const char *close;
+    char        more[256];
+    int         n;
+    if (!c) return CMOL_ERR_ARGS;
+    if (c->constrained > 0) cmol_session_constrain(c->session, NULL, NULL);
+    c->constrained  = 0;
+    c->call_grammar = NULL;
+    if (!rules) return CMOL_OK;
+    close = c->prompt.fmt->call_close;
+    if (!close) return CMOL_ERR_UNSUPPORTED;
+
+    /* The end marker is optional: a call without one ends with the reply. */
+    n = snprintf(more, sizeof more, "cmol-call ::= [ \\n]? root [ \\n]? (\"");
+    for (; *close; close++)
+        n += snprintf(more + n, sizeof more - (size_t)n,
+                      (unsigned char)*close < 0x80 ? "\\x%02x" : "%c", *close);
+    snprintf(more + n, sizeof more - (size_t)n, "\")?");
+    c->call_grammar = cmol_grammar_compile(rules, more, "cmol-call", buf, cap, msg, msg_cap);
+    return c->call_grammar ? CMOL_OK : CMOL_ERR_INVALID;
+}
+
+/* Before each new token: put the grammar in force inside a call, and only
+ * there.  The token that began the call may already contain some of it. */
+static void constrain_call(cmol_chat_t *c) {
+    if (c->split.kind != CMOL_PIECE_CALL) {
+        if (c->constrained > 0) cmol_session_constrain(c->session, NULL, NULL);
+        c->constrained = 0;
+    } else if (c->call_grammar && !c->constrained) {
+        char   so_far[sizeof c->split.out + sizeof c->split.hold];
+        size_t n = c->call_len, held = (size_t)c->split.n_hold;
+        c->constrained = -1;
+        if (n + held >= sizeof so_far) return;
+        memcpy(so_far, c->prompt.buf + c->prompt.cap, n);
+        memcpy(so_far + n, c->split.hold, held);
+        so_far[n + held] = '\0';
+        if (cmol_session_constrain(c->session, c->call_grammar, so_far) == CMOL_OK)
+            c->constrained = 1;
+    }
+}
+
 int cmol_chat_step(cmol_chat_t *c, cmol_chat_piece_t *piece) {
     cmol_err_t err = CMOL_OK;
     int        kind, r, stop = 0;
@@ -537,6 +577,7 @@ int cmol_chat_step(cmol_chat_t *c, cmol_chat_piece_t *piece) {
 
     kind = cmol_split_next(&c->split, &piece->text);
     if (!kind && !c->ended) {
+        constrain_call(c);
         r = cmol_step(c->session, &piece->token);
         if (r < 0 || r == CMOL_STEP_PROMPT) return r;
         if (r == CMOL_STEP_TOKEN) {
@@ -588,6 +629,7 @@ static void restart(cmol_chat_t *c, int turn) {
     c->prompt.turn = turn;
     start_split(c);
     c->ended = 0;
+    c->constrained = 0;
 }
 
 cmol_err_t cmol_chat_rewind(cmol_chat_t *c, int pos) {
