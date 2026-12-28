@@ -164,17 +164,23 @@ typedef struct {
  * KV cache  (per session, carved from arena)
  *
  * Layout (both k and v are contiguous flat arrays):
- *   k[layer][pos][kv_head][dim]  →  index = ((layer * max_tokens + pos)
- *                                           * n_kv_heads + kv_head)
- *                                           * d_head
+ *   k[layer][kv_head][pos][dim], see cmol_kv_at().  Attention walks one head
+ *   over all positions, so these are kept together: with the heads of a
+ *   position together, a Cortex-A72 waits for memory at every step.
  * ====================================================================== */
 
 typedef struct {
-    float *k;           /* [n_layers * max_tokens * n_kv_heads * d_head]  */
+    float *k;           /* [n_layers * n_kv_heads * max_tokens * d_head]  */
     float *v;           /* same shape                                      */
     int    n_tokens;    /* current fill position (next write goes here)    */
     int    max_tokens;  /* = cfg.max_ctx                                   */
 } cmol_kvcache_t;
+
+/* Index in k and v of head `h_kv` of layer `layer` at position `pos`. */
+static inline size_t cmol_kv_at(const cmol_hparams_t *hp, const cmol_kvcache_t *kv,
+                                int layer, int h_kv, int pos) {
+    return (((size_t)layer * hp->n_kv_heads + h_kv) * kv->max_tokens + pos) * hp->d_head;
+}
 
 /* =========================================================================
  * Arena allocator

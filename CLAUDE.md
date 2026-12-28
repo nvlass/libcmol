@@ -90,7 +90,7 @@ overwrites its query, so `q` ends up as the input to the `wo` projection.
 `k` and `v` are flat `float` arrays shared across all sessions per model:
 
 ```
-index = ((layer * max_tokens + pos) * n_kv_heads + h_kv) * d_head
+index = ((layer * n_kv_heads + h_kv) * max_tokens + pos) * d_head      (cmol_kv_at)
 ```
 
 ### SIMD Dispatch
@@ -111,7 +111,7 @@ Each kernel uses `__attribute__((target(...)))` — no global `-march` required 
 - `kn->matmul4`: four activations share the unpacking of the weights. More at once gains nothing on an
   M1. NULL where it doesn't pay (x86, portable `int`); then `prefill_chunk` becomes 1
 - Row functions have one body for N = 1 and 4 (macro in NEON, `INT_ROW` inline for `int`), so results are
-  identical. Change both at once, and time N = 1 too: that is the reply speed
+  identical (except rounding for rows > `NEON_CHUNK4`/`INT_CHUNK4`, split into more passes). Change both at once, and time N = 1 too: that is the reply speed
 - `cmol_matmul_tokens()` stores tokens one after the other, unlike `matmul`'s `n` (columns)
 - Tokens of a batch write all their K/V first; each then attends only up to its own position
 

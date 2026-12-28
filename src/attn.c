@@ -62,10 +62,6 @@ void cmol_attn_weighted_sum(float *restrict out, const float *restrict scores,
  * cmol_attn_forward
  *
  * See attn.h for the full contract.
- *
- * KV cache layout (k and v are flat arrays):
- *   k[layer][pos][kv_head][dim]
- *   index = ((layer * max_tokens + pos) * n_kv_heads + h_kv) * d_head
  */
 void cmol_attn_forward(const cmol_hparams_t *hp,
                         const cmol_kernels_t *kn,
@@ -88,7 +84,7 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     int d_model    = hp->d_model;
     int kv_dim     = n_kv_heads * d_head;
     int q_dim      = n_heads * d_head;   /* may differ from d_model */
-    int t, h;
+    int t, h, h_kv, end;
 
     /* ── 1. Project Q, K, V ─────────────────────────────────────────── */
     cmol_tensor_t *wq = cmol__find_blk(tensors, n_tensors, layer, "attn_q.weight");
@@ -135,10 +131,13 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     }
 
     /* ── 4. Write K, V into cache from position `pos` ────────────────── */
-    {
-        size_t at = ((size_t)layer * kvcache->max_tokens + pos) * kv_dim;
-        memcpy(kvcache->k + at, k_buf, (size_t)n * kv_dim * sizeof(float));
-        memcpy(kvcache->v + at, v_buf, (size_t)n * kv_dim * sizeof(float));
+    for (h_kv = 0; h_kv < n_kv_heads; h_kv++) {
+        size_t at = cmol_kv_at(hp, kvcache, layer, h_kv, pos);
+        for (t = 0; t < n; t++, at += d_head) {
+            int from = t * kv_dim + h_kv * d_head;
+            memcpy(kvcache->k + at, k_buf + from, (size_t)d_head * sizeof(float));
+            memcpy(kvcache->v + at, v_buf + from, (size_t)d_head * sizeof(float));
+        }
     }
 
     /* ── 5. GQA scaled dot-product attention ────────────────────────── */
@@ -146,21 +145,27 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
                                           : 1.0f / sqrtf((float)d_head);
 
     /* Each head's query is finished with once its scores are computed, so the
-     * head's output overwrites it: q ends up as the concatenated output. */
-    for (t = 0; t < n; t++) {
-        int seqlen = pos + t + 1;   /* up to this token, not the later ones */
-        for (h = 0; h < n_heads; h++) {
-            int    h_kv  = h * n_kv_heads / n_heads;   /* GQA head mapping */
-            float *qh    = q + t * q_dim + h * d_head;
-            size_t base  = (size_t)layer * kvcache->max_tokens * kv_dim
-                         + h_kv * d_head;
+     * head's output overwrites it: q ends up as the concatenated output.
+     *
+     * Everything that reads one KV head runs back to back (heads h .. end-1 of
+     * all tokens), while its keys and values are still in the CPU's cache. */
+    for (h = 0; h < n_heads; h = end) {
+        const float *k, *v;
+        h_kv = h * n_kv_heads / n_heads;   /* GQA head mapping */
+        for (end = h + 1; end < n_heads && end * n_kv_heads / n_heads == h_kv; end++) {}
+        k = kvcache->k + cmol_kv_at(hp, kvcache, layer, h_kv, 0);
+        v = kvcache->v + cmol_kv_at(hp, kvcache, layer, h_kv, 0);
 
-            cmol_attn_scores(scores, qh, kvcache->k + base, kv_dim,
-                             seqlen, d_head, scale);
-            cmol_softmax(scores, seqlen);
-            memset(qh, 0, (size_t)d_head * sizeof(float));
-            cmol_attn_weighted_sum(qh, scores, kvcache->v + base, kv_dim,
-                                   seqlen, d_head);
+        for (t = 0; t < n; t++) {
+            int    seqlen = pos + t + 1;   /* up to this token, not the later ones */
+            float *qh     = q + t * q_dim + h * d_head;
+            float *stop   = q + t * q_dim + end * d_head;
+            for (; qh < stop; qh += d_head) {
+                cmol_attn_scores(scores, qh, k, d_head, seqlen, d_head, scale);
+                cmol_softmax(scores, seqlen);
+                memset(qh, 0, (size_t)d_head * sizeof(float));
+                cmol_attn_weighted_sum(qh, scores, v, d_head, seqlen, d_head);
+            }
         }
     }
 

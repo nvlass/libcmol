@@ -1095,17 +1095,23 @@ typedef struct {
  * KV cache  (per session, carved from arena)
  *
  * Layout (both k and v are contiguous flat arrays):
- *   k[layer][pos][kv_head][dim]  →  index = ((layer * max_tokens + pos)
- *                                           * n_kv_heads + kv_head)
- *                                           * d_head
+ *   k[layer][kv_head][pos][dim], see cmol_kv_at().  Attention walks one head
+ *   over all positions, so these are kept together: with the heads of a
+ *   position together, a Cortex-A72 waits for memory at every step.
  * ====================================================================== */
 
 typedef struct {
-    float *k;           /* [n_layers * max_tokens * n_kv_heads * d_head]  */
+    float *k;           /* [n_layers * n_kv_heads * max_tokens * d_head]  */
     float *v;           /* same shape                                      */
     int    n_tokens;    /* current fill position (next write goes here)    */
     int    max_tokens;  /* = cfg.max_ctx                                   */
 } cmol_kvcache_t;
+
+/* Index in k and v of head `h_kv` of layer `layer` at position `pos`. */
+static inline size_t cmol_kv_at(const cmol_hparams_t *hp, const cmol_kvcache_t *kv,
+                                int layer, int h_kv, int pos) {
+    return (((size_t)layer * hp->n_kv_heads + h_kv) * kv->max_tokens + pos) * hp->d_head;
+}
 
 /* =========================================================================
  * Arena allocator
@@ -5076,10 +5082,6 @@ void cmol_attn_weighted_sum(float *restrict out, const float *restrict scores,
  * cmol_attn_forward
  *
  * See attn.h for the full contract.
- *
- * KV cache layout (k and v are flat arrays):
- *   k[layer][pos][kv_head][dim]
- *   index = ((layer * max_tokens + pos) * n_kv_heads + h_kv) * d_head
  */
 void cmol_attn_forward(const cmol_hparams_t *hp,
                         const cmol_kernels_t *kn,
@@ -5102,7 +5104,7 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     int d_model    = hp->d_model;
     int kv_dim     = n_kv_heads * d_head;
     int q_dim      = n_heads * d_head;   /* may differ from d_model */
-    int t, h;
+    int t, h, h_kv, end;
 
     /* ── 1. Project Q, K, V ─────────────────────────────────────────── */
     cmol_tensor_t *wq = cmol__find_blk(tensors, n_tensors, layer, "attn_q.weight");
@@ -5149,10 +5151,13 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     }
 
     /* ── 4. Write K, V into cache from position `pos` ────────────────── */
-    {
-        size_t at = ((size_t)layer * kvcache->max_tokens + pos) * kv_dim;
-        memcpy(kvcache->k + at, k_buf, (size_t)n * kv_dim * sizeof(float));
-        memcpy(kvcache->v + at, v_buf, (size_t)n * kv_dim * sizeof(float));
+    for (h_kv = 0; h_kv < n_kv_heads; h_kv++) {
+        size_t at = cmol_kv_at(hp, kvcache, layer, h_kv, pos);
+        for (t = 0; t < n; t++, at += d_head) {
+            int from = t * kv_dim + h_kv * d_head;
+            memcpy(kvcache->k + at, k_buf + from, (size_t)d_head * sizeof(float));
+            memcpy(kvcache->v + at, v_buf + from, (size_t)d_head * sizeof(float));
+        }
     }
 
     /* ── 5. GQA scaled dot-product attention ────────────────────────── */
@@ -5160,21 +5165,27 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
                                           : 1.0f / sqrtf((float)d_head);
 
     /* Each head's query is finished with once its scores are computed, so the
-     * head's output overwrites it: q ends up as the concatenated output. */
-    for (t = 0; t < n; t++) {
-        int seqlen = pos + t + 1;   /* up to this token, not the later ones */
-        for (h = 0; h < n_heads; h++) {
-            int    h_kv  = h * n_kv_heads / n_heads;   /* GQA head mapping */
-            float *qh    = q + t * q_dim + h * d_head;
-            size_t base  = (size_t)layer * kvcache->max_tokens * kv_dim
-                         + h_kv * d_head;
+     * head's output overwrites it: q ends up as the concatenated output.
+     *
+     * Everything that reads one KV head runs back to back (heads h .. end-1 of
+     * all tokens), while its keys and values are still in the CPU's cache. */
+    for (h = 0; h < n_heads; h = end) {
+        const float *k, *v;
+        h_kv = h * n_kv_heads / n_heads;   /* GQA head mapping */
+        for (end = h + 1; end < n_heads && end * n_kv_heads / n_heads == h_kv; end++) {}
+        k = kvcache->k + cmol_kv_at(hp, kvcache, layer, h_kv, 0);
+        v = kvcache->v + cmol_kv_at(hp, kvcache, layer, h_kv, 0);
 
-            cmol_attn_scores(scores, qh, kvcache->k + base, kv_dim,
-                             seqlen, d_head, scale);
-            cmol_softmax(scores, seqlen);
-            memset(qh, 0, (size_t)d_head * sizeof(float));
-            cmol_attn_weighted_sum(qh, scores, kvcache->v + base, kv_dim,
-                                   seqlen, d_head);
+        for (t = 0; t < n; t++) {
+            int    seqlen = pos + t + 1;   /* up to this token, not the later ones */
+            float *qh     = q + t * q_dim + h * d_head;
+            float *stop   = q + t * q_dim + end * d_head;
+            for (; qh < stop; qh += d_head) {
+                cmol_attn_scores(scores, qh, k, d_head, seqlen, d_head, scale);
+                cmol_softmax(scores, seqlen);
+                memset(qh, 0, (size_t)d_head * sizeof(float));
+                cmol_attn_weighted_sum(qh, scores, v, d_head, seqlen, d_head);
+            }
         }
     }
 
@@ -6825,7 +6836,7 @@ cmol_err_t cmol_generate(cmol_session_t          *s,
  * Format, all in the machine's byte order (a file from the other order fails
  * the magic check):
  *   save_header_t
- *   K, then V: for each layer, n_tokens * n_kv_heads * d_head floats
+ *   K, then V: for each layer and KV head, n_tokens * d_head floats
  *   uint64_t checksum of everything before it
  *
  * Raise SAVE_VERSION when the format changes, and also when the forward pass
@@ -6837,7 +6848,7 @@ cmol_err_t cmol_generate(cmol_session_t          *s,
 #include <string.h>
 
 #define SAVE_MAGIC   0x534D4343u /* "CCMS" */
-#define SAVE_VERSION 1u
+#define SAVE_VERSION 2u
 
 typedef struct {
     uint32_t magic, version;
@@ -6879,12 +6890,13 @@ static uint64_t model_fingerprint(const cmol_model_t *m) {
     return h;
 }
 
-/* The part of layer `l` of k or v that holds n tokens. */
-static float *kv_part(const cmol_session_t *s, float *kv, int l, int n, size_t *bytes) {
-    const cmol_hparams_t *hp = &s->model->hparams;
-    size_t row = (size_t)(hp->n_kv_heads * hp->d_head);
-    *bytes = (size_t)n * row * sizeof(float);
-    return kv + (size_t)l * (size_t)s->kvcache.max_tokens * row;
+/* Bytes that n tokens take in one KV head, and how many heads all layers have:
+ * the first n tokens of a head are the only parts of k and v in one piece. */
+static size_t head_bytes(const cmol_session_t *s, int n) {
+    return (size_t)n * s->model->hparams.d_head * sizeof(float);
+}
+static int all_kv_heads(const cmol_session_t *s) {
+    return s->model->hparams.n_layers * s->model->hparams.n_kv_heads;
 }
 
 static int reading_prompt(const cmol_session_t *s) {
@@ -6894,7 +6906,7 @@ static int reading_prompt(const cmol_session_t *s) {
 cmol_err_t cmol_session_save(const cmol_session_t *s, cmol_write_fn_t write, void *ud) {
     save_header_t h;
     uint64_t      sum;
-    int           half, l;
+    int           half, h_kv;
 
     if (!s || !write || reading_prompt(s)) return CMOL_ERR_ARGS;
 
@@ -6908,9 +6920,10 @@ cmol_err_t cmol_session_save(const cmol_session_t *s, cmol_write_fn_t write, voi
     if (write(ud, &h, sizeof h) != 0) return CMOL_ERR_IO;
 
     for (half = 0; half < 2 && h.n_tokens > 0; half++) {
-        for (l = 0; l < s->model->hparams.n_layers; l++) {
-            size_t n;
-            float *p = kv_part(s, half ? s->kvcache.v : s->kvcache.k, l, h.n_tokens, &n);
+        for (h_kv = 0; h_kv < all_kv_heads(s); h_kv++) {
+            size_t n = head_bytes(s, h.n_tokens);
+            float *p = (half ? s->kvcache.v : s->kvcache.k)
+                     + cmol_kv_at(&s->model->hparams, &s->kvcache, 0, h_kv, 0);
             sum = hash_words(sum, p, n);
             if (write(ud, p, n) != 0) return CMOL_ERR_IO;
         }
@@ -6921,7 +6934,7 @@ cmol_err_t cmol_session_save(const cmol_session_t *s, cmol_write_fn_t write, voi
 cmol_err_t cmol_session_load(cmol_session_t *s, cmol_read_fn_t read, void *ud) {
     save_header_t h;
     uint64_t      sum, want;
-    int           half, l;
+    int           half, h_kv;
 
     if (!s || !read) return CMOL_ERR_ARGS;
     cmol_session_reset(s);
@@ -6936,9 +6949,10 @@ cmol_err_t cmol_session_load(cmol_session_t *s, cmol_read_fn_t read, void *ud) {
 
     sum = hash_words(HASH_START, &h, sizeof h);
     for (half = 0; half < 2 && h.n_tokens > 0; half++) {
-        for (l = 0; l < s->model->hparams.n_layers; l++) {
-            size_t n;
-            float *p = kv_part(s, half ? s->kvcache.v : s->kvcache.k, l, h.n_tokens, &n);
+        for (h_kv = 0; h_kv < all_kv_heads(s); h_kv++) {
+            size_t n = head_bytes(s, h.n_tokens);
+            float *p = (half ? s->kvcache.v : s->kvcache.k)
+                     + cmol_kv_at(&s->model->hparams, &s->kvcache, 0, h_kv, 0);
             if (read(ud, p, n) != 0) return CMOL_ERR_IO;
             sum = hash_words(sum, p, n);
         }

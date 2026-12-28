@@ -5,7 +5,7 @@
  * Format, all in the machine's byte order (a file from the other order fails
  * the magic check):
  *   save_header_t
- *   K, then V: for each layer, n_tokens * n_kv_heads * d_head floats
+ *   K, then V: for each layer and KV head, n_tokens * d_head floats
  *   uint64_t checksum of everything before it
  *
  * Raise SAVE_VERSION when the format changes, and also when the forward pass
@@ -19,7 +19,7 @@
 #include <string.h>
 
 #define SAVE_MAGIC   0x534D4343u /* "CCMS" */
-#define SAVE_VERSION 1u
+#define SAVE_VERSION 2u
 
 typedef struct {
     uint32_t magic, version;
@@ -61,12 +61,13 @@ static uint64_t model_fingerprint(const cmol_model_t *m) {
     return h;
 }
 
-/* The part of layer `l` of k or v that holds n tokens. */
-static float *kv_part(const cmol_session_t *s, float *kv, int l, int n, size_t *bytes) {
-    const cmol_hparams_t *hp = &s->model->hparams;
-    size_t row = (size_t)(hp->n_kv_heads * hp->d_head);
-    *bytes = (size_t)n * row * sizeof(float);
-    return kv + (size_t)l * (size_t)s->kvcache.max_tokens * row;
+/* Bytes that n tokens take in one KV head, and how many heads all layers have:
+ * the first n tokens of a head are the only parts of k and v in one piece. */
+static size_t head_bytes(const cmol_session_t *s, int n) {
+    return (size_t)n * s->model->hparams.d_head * sizeof(float);
+}
+static int all_kv_heads(const cmol_session_t *s) {
+    return s->model->hparams.n_layers * s->model->hparams.n_kv_heads;
 }
 
 static int reading_prompt(const cmol_session_t *s) {
@@ -76,7 +77,7 @@ static int reading_prompt(const cmol_session_t *s) {
 cmol_err_t cmol_session_save(const cmol_session_t *s, cmol_write_fn_t write, void *ud) {
     save_header_t h;
     uint64_t      sum;
-    int           half, l;
+    int           half, h_kv;
 
     if (!s || !write || reading_prompt(s)) return CMOL_ERR_ARGS;
 
@@ -90,9 +91,10 @@ cmol_err_t cmol_session_save(const cmol_session_t *s, cmol_write_fn_t write, voi
     if (write(ud, &h, sizeof h) != 0) return CMOL_ERR_IO;
 
     for (half = 0; half < 2 && h.n_tokens > 0; half++) {
-        for (l = 0; l < s->model->hparams.n_layers; l++) {
-            size_t n;
-            float *p = kv_part(s, half ? s->kvcache.v : s->kvcache.k, l, h.n_tokens, &n);
+        for (h_kv = 0; h_kv < all_kv_heads(s); h_kv++) {
+            size_t n = head_bytes(s, h.n_tokens);
+            float *p = (half ? s->kvcache.v : s->kvcache.k)
+                     + cmol_kv_at(&s->model->hparams, &s->kvcache, 0, h_kv, 0);
             sum = hash_words(sum, p, n);
             if (write(ud, p, n) != 0) return CMOL_ERR_IO;
         }
@@ -103,7 +105,7 @@ cmol_err_t cmol_session_save(const cmol_session_t *s, cmol_write_fn_t write, voi
 cmol_err_t cmol_session_load(cmol_session_t *s, cmol_read_fn_t read, void *ud) {
     save_header_t h;
     uint64_t      sum, want;
-    int           half, l;
+    int           half, h_kv;
 
     if (!s || !read) return CMOL_ERR_ARGS;
     cmol_session_reset(s);
@@ -118,9 +120,10 @@ cmol_err_t cmol_session_load(cmol_session_t *s, cmol_read_fn_t read, void *ud) {
 
     sum = hash_words(HASH_START, &h, sizeof h);
     for (half = 0; half < 2 && h.n_tokens > 0; half++) {
-        for (l = 0; l < s->model->hparams.n_layers; l++) {
-            size_t n;
-            float *p = kv_part(s, half ? s->kvcache.v : s->kvcache.k, l, h.n_tokens, &n);
+        for (h_kv = 0; h_kv < all_kv_heads(s); h_kv++) {
+            size_t n = head_bytes(s, h.n_tokens);
+            float *p = (half ? s->kvcache.v : s->kvcache.k)
+                     + cmol_kv_at(&s->model->hparams, &s->kvcache, 0, h_kv, 0);
             if (read(ud, p, n) != 0) return CMOL_ERR_IO;
             sum = hash_words(sum, p, n);
         }
