@@ -25,6 +25,15 @@
 
 #define ATTN_LANES 16
 
+/* Earlier positions per pass, see heads_share().  A block takes 4 * d_head
+ * bytes per position (8 KB for a head size of 64), which should fit in the
+ * CPU's first-level cache.  A multiple of 4: other sizes would change the
+ * order of additions in cmol_attn_weighted_sum, and so the rounding. */
+#ifndef CMOL_ATTN_BLOCK
+#  define CMOL_ATTN_BLOCK 32
+#endif
+typedef char chk_attn_block[(CMOL_ATTN_BLOCK > 0 && CMOL_ATTN_BLOCK % 4 == 0) ? 1 : -1];
+
 void cmol_attn_scores(float *restrict scores, const float *restrict q,
                       const float *restrict k, int stride,
                       int n, int d_head, float scale) {
@@ -82,38 +91,54 @@ static void qkv_share(void *arg, int i, int n) {
 
 /* Scaled dot-product attention for a share of the query heads.
  *
- * Each head's query is finished with once its scores are computed, so the
- * head's output overwrites it: q ends up as the concatenated output.
+ * All query heads and tokens that read one KV head are done together, a block
+ * of positions at a time (CMOL_ATTN_BLOCK): each block comes from RAM once and
+ * is then reused from the CPU's cache.  Position by position would do the same
+ * with more overhead; all positions at once don't fit, above all when several
+ * cores share a cache.
  *
- * Everything that reads one KV head runs back to back (heads h .. end-1 of
- * all tokens), while its keys and values are still in the CPU's cache. */
+ * Each head's query is finished with once its scores are computed, so the
+ * head's output overwrites it: q ends up as the concatenated output. */
 static void heads_share(void *arg, int i, int n) {
     const attn_args_t    *a      = (const attn_args_t *)arg;
     const cmol_hparams_t *hp     = a->hp;
     int                   d_head = hp->d_head, q_dim = hp->n_heads * d_head;
     int                   last   = cmol_share(hp->n_heads, i + 1, n, 1);
-    float                *scores = a->scores + (size_t)i * a->kvcache->max_tokens;
+    size_t                ctx    = (size_t)a->kvcache->max_tokens;
+    float                *mine   = a->scores
+                                 + (size_t)i * ctx * (size_t)(a->n * cmol_heads_per_kv(hp));
     float                 scale  = hp->attn_scale != 0.0f ? hp->attn_scale
                                                           : 1.0f / sqrtf((float)d_head);
-    int t, h, end;
+    int t, h, first, end, from, len;
 
-    for (h = cmol_share(hp->n_heads, i, n, 1); h < last; h = end) {
-        int          h_kv = h * hp->n_kv_heads / hp->n_heads;   /* GQA head mapping */
+    for (first = cmol_share(hp->n_heads, i, n, 1); first < last; first = end) {
+        int          h_kv = first * hp->n_kv_heads / hp->n_heads;   /* GQA head mapping */
         size_t       at   = cmol_kv_at(hp, a->kvcache, a->layer, h_kv, 0);
         const float *k    = a->kvcache->k + at, *v = a->kvcache->v + at;
-        for (end = h + 1; end < last && end * hp->n_kv_heads / hp->n_heads == h_kv; end++) {}
+        float       *scores, *qh;
+        for (end = first + 1; end < last && end * hp->n_kv_heads / hp->n_heads == h_kv; end++) {}
 
-        for (t = 0; t < a->n; t++) {
-            int    seqlen = a->pos + t + 1;   /* up to this token, not the later ones */
-            float *qh     = a->q + t * q_dim + h * d_head;
-            float *stop   = a->q + t * q_dim + end * d_head;
-            for (; qh < stop; qh += d_head) {
-                cmol_attn_scores(scores, qh, k, d_head, seqlen, d_head, scale);
-                cmol_softmax(scores, seqlen);
-                memset(qh, 0, (size_t)d_head * sizeof(float));
-                cmol_attn_weighted_sum(qh, scores, v, d_head, seqlen, d_head);
-            }
+/* Each token attends up to its own position, not to the later ones. */
+#define EACH_QUERY                                                             \
+    for (t = 0, scores = mine; t < a->n; t++)                                  \
+        for (h = first, qh = a->q + t * q_dim + h * d_head; h < end;           \
+             h++, qh += d_head, scores += ctx)
+#define EACH_BLOCK for (from = 0; from < a->pos + a->n; from += CMOL_ATTN_BLOCK)
+#define BLOCK_LEN  (len = a->pos + t + 1 - from, len < CMOL_ATTN_BLOCK ? len : CMOL_ATTN_BLOCK)
+
+        EACH_BLOCK EACH_QUERY
+            cmol_attn_scores(scores + from, qh, k + (size_t)from * d_head, d_head,
+                             BLOCK_LEN, d_head, scale);
+        EACH_QUERY {
+            cmol_softmax(scores, a->pos + t + 1);
+            memset(qh, 0, (size_t)d_head * sizeof(float));
         }
+        EACH_BLOCK EACH_QUERY
+            cmol_attn_weighted_sum(qh, scores + from, v + (size_t)from * d_head, d_head,
+                                   BLOCK_LEN, d_head);
+#undef EACH_QUERY
+#undef EACH_BLOCK
+#undef BLOCK_LEN
     }
 }
 

@@ -121,6 +121,8 @@ Each kernel uses `__attribute__((target(...)))` — no global `-march` required 
   (`prompt_cores`, or `reply_cores` when logits are wanted). `threads.c` is one possible `parallel`, public API only
 - Split: rows of each matmul (`cmol_matmul_rows()`, multiples of `CMOL_ROW_UNIT`), query heads in attention.
   Shares must not change any result; `test_threads` compares saved sessions bit for bit
+- Attention walks the positions in blocks of `CMOL_ATTN_BLOCK` for all tokens and query heads of one KV head
+  (`heads_share()`): a Pi 4 has 1 MB of cache for four cores and is limited by RAM reads. An M1 hides such problems
 - Every split costs a hand-over, so put neighbouring steps in one task (`qkv_share`, `ffn_share`)
 - A new field in `cmol_config_t` also goes into `bindings/python/cmol.py` and the Python example in the guide:
   a shorter struct there makes the library read past its end
