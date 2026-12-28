@@ -619,10 +619,14 @@ The results are bit for bit the same with any number of cores. Tokens per second
 - **More isn't always faster.** Don't use more than the number of fast cores that are free. Replies read nearly the whole model from memory for every token, so on a small board they may be fastest with fewer cores than reading.
 - **Measure it:** `build/examples/bench model.gguf -c 4 -C 2` uses 4 cores for reading and 2 for replies.
 - The threads wait busily during a token and sleep between replies, so expect the cores to be fully used while the model works.
-- Each extra core takes `4 * max_ctx` bytes per session, plus the stack of its thread.
+- Each extra core takes some memory per session, for example 64 KB for Qwen3-0.6B with a `max_ctx` of 2048, plus the stack of its thread.
 - One pool can serve several models and sessions. If two sessions generate at the same moment, one gets the extra threads and the other works on its own core.
 
 If your program already has a thread pool or its own scheduler, write the function yourself. It calls `task(arg, i, n)` once for each `i` from 0 to `n-1` and returns when all are done. It is called hundreds of times per token, so handing over work has to take microseconds, not milliseconds.
+
+### Long contexts and the CPU's cache
+
+For every token, the model goes back over all earlier ones, 32 at a time by default. If your CPU has an unusual cache, another block size may be faster: compile with `-DCMOL_ATTN_BLOCK=64`, or any multiple of 4, and compare with `build/examples/bench model.gguf -p 1001 -r 1`. The results stay the same.
 
 `cmol_load_buffer` loads a model from memory. See [examples/baremetal](../examples/baremetal).
 

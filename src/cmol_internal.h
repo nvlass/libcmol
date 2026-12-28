@@ -176,6 +176,11 @@ typedef struct {
     int    max_tokens;  /* = cfg.max_ctx                                   */
 } cmol_kvcache_t;
 
+/* The most query heads that read the same KV head. */
+static inline int cmol_heads_per_kv(const cmol_hparams_t *hp) {
+    return (hp->n_heads + hp->n_kv_heads - 1) / hp->n_kv_heads;
+}
+
 /* Index in k and v of head `h_kv` of layer `layer` at position `pos`. */
 static inline size_t cmol_kv_at(const cmol_hparams_t *hp, const cmol_kvcache_t *kv,
                                 int layer, int h_kv, int pos) {

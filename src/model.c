@@ -19,13 +19,13 @@
  *                              blk.{i}.ffn_gate.weight / ffn_up / ffn_down
  *
  * Scratch layout, in order (floats; size in cmol_scratch_floats).  All but
- * scores and logits hold n tokens, one after the other:
+ * logits hold n tokens, one after the other:
  *   x[d_model]              residual stream
  *   xnorm[d_model]          post-RMSNorm temp
  *   q[n_heads*d_head]       Q projection, then concatenated attention output
  *   k_buf[kv_dim]           K projection   (kv_dim = n_kv_heads*d_head)
  *   v_buf[kv_dim]           V projection
- *   scores[cores*max_ctx]   attention score scratch, for each core
+ *   scores[cores*heads_per_kv*max_ctx]  attention scores, for each core
  *   attn_out[d_model]       attention output (reused for ffn down)
  *   ffn_gate[d_ffn]         gate activation
  *   ffn_up[d_ffn]           up activation
@@ -169,9 +169,9 @@ size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx, int batch, int
     size_t per_token = 3u * (size_t)hp->d_model
          + (size_t)hp->n_heads * (size_t)hp->d_head
          + 2u * (size_t)hp->n_kv_heads * (size_t)hp->d_head
-         + 2u * (size_t)hp->d_ffn;
-    return (size_t)batch * per_token + (size_t)cores * (size_t)max_ctx
-         + (size_t)hp->vocab_size;
+         + 2u * (size_t)hp->d_ffn
+         + (size_t)(cores * cmol_heads_per_kv(hp)) * (size_t)max_ctx;
+    return (size_t)batch * per_token + (size_t)hp->vocab_size;
 }
 
 typedef struct {
@@ -240,8 +240,9 @@ static float *model_run(const cmol_model_t  *model,
     float *q_buf     = xnorm    + n * d;                 /* [heads*d_head] */
     float *k_buf     = q_buf    + n * hp->n_heads * hp->d_head; /* [kv]  */
     float *v_buf     = k_buf    + n * kv;                /* [kv]      */
-    float *scores    = v_buf    + n * kv;                /* [cores*ctx] */
-    float *attn_out  = scores   + cmol_max_cores(&model->cfg) * ctx;                   /* [d]       */
+    float *scores    = v_buf    + n * kv;                /* [cores*heads_per_kv*ctx] */
+    float *attn_out  = scores   + (size_t)(n * cmol_max_cores(&model->cfg)
+                                           * cmol_heads_per_kv(hp)) * ctx;                   /* [d]       */
     float *ffn_gate  = attn_out + n * d;                 /* [d_ffn]   */
     float *ffn_up    = ffn_gate + n * d_ffn;             /* [d_ffn]   */
     float *logits    = ffn_up   + n * d_ffn;             /* [vocab_size] */

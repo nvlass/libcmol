@@ -27,7 +27,7 @@
  *   q       [n][hp->n_heads * hp->d_head]  (d_model for most models)
  *   k_buf   [n][hp->n_kv_heads * hp->d_head]
  *   v_buf   [n][hp->n_kv_heads * hp->d_head]
- *   scores  [kn->cores.n][kvcache->max_tokens]
+ *   scores  [kn->cores.n][n][cmol_heads_per_kv(hp)][kvcache->max_tokens]
  *   out     [n][hp->d_model]
  */
 void cmol_attn_forward(const cmol_hparams_t *hp,
