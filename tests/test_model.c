@@ -359,13 +359,7 @@ static void build_micro_model(void) {
     g_micro_sess.kvcache.n_tokens      = 0;
     g_micro_sess.kvcache.max_tokens    = MICRO_CTX;
 
-    /* Scratch:
-     *   (5*d + 2*kv_dim + max_ctx + 2*d_ffn + vocab_size) floats */
-    size_t sc_sz = (size_t)(5 * MICRO_D
-                            + 2 * MICRO_KVHEADS * MICRO_DHEAD
-                            + MICRO_CTX
-                            + 2 * MICRO_DFFN
-                            + MICRO_VOCAB);
+    size_t sc_sz = cmol_scratch_floats(&g_micro_model.hparams, MICRO_CTX, 4);
     g_scratch = (float *)calloc(sc_sz, sizeof(float));
     g_micro_sess.scratch      = g_scratch;
     g_micro_sess.scratch_size = sc_sz * sizeof(float);
@@ -428,6 +422,7 @@ static void test_prefill(void) {
     }
     build_micro_model();
 
+    static const int32_t prompt[] = { 3, 1, 4, 1 };
     float ref[MICRO_VOCAB];
     cmol_model_forward(&g_micro_model, &g_micro_sess, 3, 0);
     float *logits = cmol_model_forward(&g_micro_model, &g_micro_sess, 5, 1);
@@ -438,7 +433,7 @@ static void test_prefill(void) {
     memset(g_kv_v, 0, kv_sz * sizeof(float));
     for (i = 0; i < MICRO_VOCAB; i++) logits[i] = 42.0f;
 
-    CHECK(cmol_model_prefill(&g_micro_model, &g_micro_sess, 3, 0) == CMOL_OK,
+    CHECK(cmol_model_prefill(&g_micro_model, &g_micro_sess, prompt, 1, 0) == CMOL_OK,
           "prefill returns CMOL_OK");
     int untouched = 1;
     for (i = 0; i < MICRO_VOCAB; i++) if (logits[i] != 42.0f) untouched = 0;
@@ -449,8 +444,20 @@ static void test_prefill(void) {
           "logits after prefill identical to forward-only run");
     CHECK(ref[0] != ref[1], "reference logits are non-trivial");
 
+    for (i = 0; i < 4; i++)
+        cmol_model_forward(&g_micro_model, &g_micro_sess, prompt[i], i);
+    memcpy(ref, cmol_model_forward(&g_micro_model, &g_micro_sess, 5, 4), sizeof ref);
+    for (j = 1; j <= 4; j++) {
+        memset(g_kv_k, 0, kv_sz * sizeof(float));
+        memset(g_kv_v, 0, kv_sz * sizeof(float));
+        for (i = 0; i < 4; i += j)
+            cmol_model_prefill(&g_micro_model, &g_micro_sess, prompt + i, i + j > 4 ? 4 - i : j, i);
+        logits = cmol_model_forward(&g_micro_model, &g_micro_sess, 5, 4);
+        CHECK(memcmp(ref, logits, sizeof ref) == 0, "reading several tokens at once changes nothing");
+    }
+
     g_micro_model.n_tensors = 0;
-    CHECK(cmol_model_prefill(&g_micro_model, &g_micro_sess, 3, 0) == CMOL_ERR_INVALID,
+    CHECK(cmol_model_prefill(&g_micro_model, &g_micro_sess, prompt, 1, 0) == CMOL_ERR_INVALID,
           "missing tensors → CMOL_ERR_INVALID");
 
     free_micro_model();
@@ -514,28 +521,6 @@ static void test_attn_loops(void) {
 }
 
 /* =========================================================================
- * 6. Verify scratch minimum size formula
- *    (just checks that scratch_size >= minimum, no crash)
- * ====================================================================== */
-
-static void test_scratch_size(void) {
-    SECTION("Scratch size minimum");
-
-    int d     = MICRO_D;
-    int kv    = MICRO_KVHEADS * MICRO_DHEAD;
-    int ctx   = MICRO_CTX;
-    int dffn  = MICRO_DFFN;
-    int vocab = MICRO_VOCAB;
-
-    size_t min_floats = (size_t)(5*d + 2*kv + ctx + 2*dffn + vocab);
-    size_t got_floats = min_floats; /* we allocate exactly this in the test above */
-
-    CHECK(got_floats >= min_floats, "scratch >= minimum required");
-    printf("         scratch = %zu floats = %zu bytes\n",
-           got_floats, got_floats * sizeof(float));
-}
-
-/* =========================================================================
  * main
  * ====================================================================== */
 
@@ -550,7 +535,6 @@ int main(void) {
     test_prefill();
     test_attn_loops();
     test_rope_split();
-    test_scratch_size();
 
     printf("\n=== %d/%d passed", g_pass, g_tests);
     if (g_fail) printf(", %d FAILED", g_fail);

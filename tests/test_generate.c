@@ -15,7 +15,9 @@
  */
 
 #include "../include/cmol.h"
+#include "../src/model.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -488,7 +490,7 @@ static void live_test_step(cmol_model_t *m) {
     char    buf[1024] = {0};
     int32_t tok, ids[16];
     int     n_ids = cmol_encode(m, "Once upon a time", ids, 16);
-    int     n_prompt = 0, n_tok = 0, one_each = 1, r, before;
+    int     n_prompt = 0, n_tok = 0, reads_ok = 1, r, before;
 
     cmol_session_reset(s);
     CHECK(cmol_step(s, &tok) == CMOL_STEP_DONE && tok == -1, "step without begin: done");
@@ -498,15 +500,16 @@ static void live_test_step(cmol_model_t *m) {
         before = cmol_session_pos(s);
         r = cmol_step(s, &tok);
         if (r <= 0) break;
-        if (cmol_session_pos(s) != before + 1) one_each = 0;
-        if (r == CMOL_STEP_PROMPT) n_prompt++;
+        before = cmol_session_pos(s) - before;
+        if (before != 1 && !(r == CMOL_STEP_PROMPT && before == 4)) reads_ok = 0;
+        if (r == CMOL_STEP_PROMPT) n_prompt += before;
         else { n_tok++; strcat(buf, cmol_decode_token(m, tok)); }
     }
     CHECK(r == CMOL_STEP_DONE,         "finishes without error");
     CHECK(strcmp(buf, ctx.buf) == 0,   "same sampled text as cmol_generate");
-    CHECK(n_prompt == n_ids - 1,       "one PROMPT step per prompt token but the last");
+    CHECK(n_prompt == n_ids - 1,       "PROMPT steps read every prompt token but the last");
     CHECK(n_tok == ctx.n_tokens,       "same number of tokens");
-    CHECK(one_each,                    "each step reads exactly one token");
+    CHECK(reads_ok,                    "a step reads one token, or four of the prompt");
     CHECK(cmol_step(s, &tok) == CMOL_STEP_DONE && tok == -1, "stays done");
     cmol_session_release(s);
 }
@@ -800,6 +803,53 @@ static void live_test_load_buffer(const char *path, cmol_model_t *m) {
     free(gguf);
 }
 
+/* Prompts of every length mod 4, read with and without batching. */
+static void live_test_prefill_chunk(const char *path, cmol_model_t *m) {
+    printf("\n[Live: prefill_chunk]\n");
+    static const char *const prompts[] = {
+        "The old miller", "The old miller walked", "The old miller walked home and",
+        "The old miller walked home and sat", "The old miller walked home and sat down by the fire",
+    };
+    cmol_config_t     cfg = CMOL_DEFAULT_CONFIG;
+    cmol_gen_params_t p   = CMOL_DEFAULT_PARAMS;
+    cmol_model_t     *m1;
+    cmol_session_t   *s, *s1;
+    int               i, j, v = m->hparams.vocab_size, close = 1, steps = 0, steps1 = 0, pos_ok = 1;
+    int32_t           tok;
+
+    cfg.max_ctx = 128; cfg.max_sessions = 1; cfg.prefill_chunk = 1;
+    m1 = cmol_load(path, &cfg, NULL);
+    CHECK(m1 != NULL, "loads with prefill_chunk = 1");
+    CHECK(cmol_arena_estimate(path, &cfg) > 0, "estimate");
+    if (!m1) return;
+    s  = cmol_session_acquire(m);
+    s1 = cmol_session_acquire(m1);
+    p.max_new_tokens = 0;
+    for (i = 0; i < 5; i++) {
+        const float *a, *b;
+        float        diff = 0.0f, most = 0.0f;
+        cmol_begin(s,  prompts[i], &p);
+        cmol_begin(s1, prompts[i], &p);
+        while (cmol_step(s,  &tok) > 0) steps++;
+        while (cmol_step(s1, &tok) > 0) steps1++;
+        if (cmol_session_pos(s) != cmol_session_pos(s1)) pos_ok = 0;
+        a = cmol_model_forward(m,  s,  100, cmol_session_pos(s));
+        b = cmol_model_forward(m1, s1, 100, cmol_session_pos(s1));
+        for (j = 0; j < v; j++) {
+            if (fabsf(a[j] - b[j]) > diff) diff = fabsf(a[j] - b[j]);
+            if (fabsf(b[j]) > most) most = fabsf(b[j]);
+        }
+        if (!(diff <= 1e-2f * most)) close = 0;
+        printf("         %d tokens: largest difference %g of %g\n", cmol_session_pos(s), diff, most);
+    }
+    printf("         %d steps, one at a time %d\n", steps, steps1);
+    CHECK(pos_ok, "every prompt token is read");
+    CHECK(close, "same logits, up to rounding");
+    CHECK(steps <= steps1, "no more steps than one at a time");
+    cmol_session_release(s);
+    cmol_free(m1);
+}
+
 static void live_test_multi_turn(cmol_model_t *m) {
     printf("\n[Live: multi-turn (KV cache accumulation)]\n");
     if (!m) { printf("  SKIP  (no model)\n"); return; }
@@ -865,6 +915,7 @@ int main(void) {
     live_test_multi_turn(m);
     live_test_load_buffer(gguf_path, m);
     live_test_step(m);
+    live_test_prefill_chunk(gguf_path, m);
     live_test_interleave(m);
     live_test_continue(m);
     live_test_rewind(m);

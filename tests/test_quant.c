@@ -436,16 +436,22 @@ static void test_int_kernels(void) {
 
     matmul_fn   fns[3]   = { cmol_matmul_int, NULL, NULL };
     const char *names[3] = { "int", "neon", "neon-dotprod" };
+    cmol_matmul4_fn_t fns4[3] = { cmol_matmul4_int, NULL, NULL };
+    static float      x4[4 * IK_MAXK];
     int n_fns = 1, t, f, ki, mode, i, r;
 #if defined(__ARM_NEON) || defined(__aarch64__)
+    fns4[n_fns]  = cmol_matmul4_neon;
     fns[n_fns++] = cmol_matmul_neon;
 #endif
 #if defined(__aarch64__)
-    if (cmol_detect_cpu().dotprod) fns[n_fns++] = cmol_matmul_neon_dotprod;
+    if (cmol_detect_cpu().dotprod) {
+        fns4[n_fns]  = cmol_matmul4_neon_dotprod;
+        fns[n_fns++] = cmol_matmul_neon_dotprod;
+    }
 #endif
 
     for (t = 0; t < 4; t++) {
-        int exact_ok = 1, bound_ok = 1, zero_ok = 1, same_ok = 1;
+        int exact_ok = 1, bound_ok = 1, zero_ok = 1, same_ok = 1, four_ok = 1;
         for (ki = 0; ki < (int)(sizeof ks / sizeof *ks); ki++) {
             int    k         = ks[ki];
             size_t row_bytes = (size_t)(k / types[t].bs) * types[t].bsz;
@@ -489,11 +495,31 @@ static void test_int_kernels(void) {
                             same_ok = 0;
                 }
             }
+
+            /* Four different tokens at once: the same as one at a time. */
+            for (i = 0; i < 4 * k; i++) x4[i] = (float)((int)(ik_rand() % 20001) - 10000) * 3e-4f;
+            for (f = 0; f < n_fns; f++) {
+                float one[IK_ROWS], four[4 * IK_ROWS + 1];
+                int   tk;
+                four[4 * IK_ROWS] = 42.0f;
+                fns4[f](four, w, x4, IK_ROWS, k, types[t].dt);
+                for (tk = 0; tk < 4; tk++) {
+                    fns[f](one, w, x4 + tk * k, IK_ROWS, k, 1, types[t].dt);
+                    for (r = 0; r < IK_ROWS; r++) {
+                        float sum_w = 0.0f;
+                        cmol_dequant_row(w + (size_t)r * row_bytes, row, k, types[t].dt);
+                        for (i = 0; i < k; i++) sum_w += fabsf(row[i]);
+                        if (!(fabsf(one[r] - four[tk * IK_ROWS + r]) <= 3.0f * sum_w * 1e-6f)) four_ok = 0;
+                    }
+                }
+                if (four[4 * IK_ROWS] != 42.0f) four_ok = 0;
+            }
         }
         printf("  %s:\n", types[t].name);
         CHECK(exact_ok, "matches scalar when activations quantise losslessly");
         CHECK(bound_ok, "within the int8 rounding bound on arbitrary floats");
         CHECK(zero_ok,  "zero activation gives zero output");
+        CHECK(four_ok,  "four tokens at once give the same as one at a time");
         if (n_fns > 1) CHECK(same_ok, "integer kernels agree to float rounding");
     }
     for (f = 0; f < n_fns; f++) printf("         covered: %s\n", names[f]);

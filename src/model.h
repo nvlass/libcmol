@@ -26,14 +26,16 @@ float *cmol_model_forward(const cmol_model_t  *model,
 /*
  * cmol_model_prefill — as cmol_model_forward, but only fills the KV cache:
  * skips the final norm and LM head.  For prompt tokens before the last one.
+ * Reads n tokens at once; n may not exceed the `batch` of cmol_scratch_floats.
  */
 cmol_err_t cmol_model_prefill(const cmol_model_t  *model,
                               struct cmol_session *session,
-                              int32_t              token,
+                              const int32_t       *tokens,
+                              int                  n,
                               int                  pos);
 
 /* Floats needed in session->scratch (layout: see model.c). */
-size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx);
+size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx, int batch);
 
 /* ---- Primitive ops exposed for unit testing --------------------------- */
 

@@ -108,14 +108,14 @@ typedef void (*cmol_log_fn_t)(int level, const char *msg, void *userdata);
 typedef struct {
     int           max_ctx;       /* max context window tokens (≤ 8192)    */
     int           max_sessions;  /* concurrent sessions to pre-allocate   */
-    int           prefill_chunk; /* internal prefill batch size (tokens)  */
+    int           prefill_chunk; /* prompt tokens per cmol_step: 4, or 1  */
     cmol_log_fn_t log_fn;        /* optional log callback; NULL = silent  */
     void         *log_ud;        /* passed through to log_fn              */
 } cmol_config_t;
 
 /* Sensible defaults for interactive / REPL use */
 #define CMOL_DEFAULT_CONFIG \
-    { .max_ctx = 2048, .max_sessions = 4, .prefill_chunk = 512, \
+    { .max_ctx = 2048, .max_sessions = 4, .prefill_chunk = 4, \
       .log_fn = NULL, .log_ud = NULL }
 
 /* =========================================================================
@@ -332,7 +332,8 @@ cmol_err_t cmol_generate(cmol_session_t          *s,
  * cmol_begin prepares the prompt and copies `params`; it does no inference.
  * Each cmol_step then does at most one forward pass and returns:
  *
- *   CMOL_STEP_PROMPT — read one prompt token; nothing generated yet
+ *   CMOL_STEP_PROMPT — read up to four prompt tokens (cmol_session_pos tells how
+ *                      many); nothing generated yet
  *   CMOL_STEP_TOKEN  — *token is the next token of the reply
  *   CMOL_STEP_DONE   — finished.  *token is the token that ended the reply, or -1
  *                      if max_new_tokens or the context limit was reached
@@ -1141,8 +1142,14 @@ typedef void (*cmol_matmul_fn_t)(
         int           n,       /* columns of B / output                  */
         cmol_dtype_t  dtype);
 
+/* Four tokens at once, quantised weights only: b holds 4 vectors of k values
+ * one after the other, out 4 of m. */
+typedef void (*cmol_matmul4_fn_t)(float *out, const void *a, const float *b,
+                                  int m, int k, cmol_dtype_t dtype);
+
 typedef struct {
-    cmol_matmul_fn_t matmul;
+    cmol_matmul_fn_t  matmul;
+    cmol_matmul4_fn_t matmul4; /* NULL: this CPU's kernel has none */
     const char      *name;    /* avx512|avx2|neon-dotprod|neon|scalar     */
 } cmol_kernels_t;
 
@@ -1402,6 +1409,14 @@ cmol_kernels_t cmol_kernels_select(void);
  */
 void cmol_dequant_row(const void *src, float *dst, int n, cmol_dtype_t dtype);
 
+/*
+ * cmol_matmul_tokens — a[m][k] times each of n vectors, stored one after the
+ * other in b and out.  Same results as n calls of kn->matmul, but faster for
+ * every four tokens if the CPU's kernel supports it.
+ */
+void cmol_matmul_tokens(const cmol_kernels_t *kn, float *out, const void *a,
+                        const float *b, int m, int k, int n, cmol_dtype_t dtype);
+
 /* ---- Kernel implementations (one per SIMD level) ---------------------- */
 
 /* Float reference: exact, slow, never selected. */
@@ -1411,6 +1426,9 @@ void cmol_matmul_scalar(float *out, const void *a, const float *b,
 /* Portable integer kernel (SMLAD on ARMv6): the fallback without SIMD. */
 void cmol_matmul_int   (float *out, const void *a, const float *b,
                          int m, int k, int n, cmol_dtype_t dtype);
+
+void cmol_matmul4_int  (float *out, const void *a, const float *b,
+                         int m, int k, cmol_dtype_t dtype);
 
 #if defined(__x86_64__) || defined(_M_X64)
 void cmol_matmul_avx2  (float *out, const void *a, const float *b,
@@ -1422,12 +1440,16 @@ void cmol_matmul_avx512(float *out, const void *a, const float *b,
 #if defined(__ARM_NEON) || defined(__aarch64__)
 void cmol_matmul_neon  (float *out, const void *a, const float *b,
                          int m, int k, int n, cmol_dtype_t dtype);
+void cmol_matmul4_neon (float *out, const void *a, const float *b,
+                         int m, int k, cmol_dtype_t dtype);
 #endif
 
 #if defined(__aarch64__)
 /* Requires SDOT — call only when cmol_detect_cpu().dotprod is set. */
 void cmol_matmul_neon_dotprod(float *out, const void *a, const float *b,
                                int m, int k, int n, cmol_dtype_t dtype);
+void cmol_matmul4_neon_dotprod(float *out, const void *a, const float *b,
+                                int m, int k, cmol_dtype_t dtype);
 #endif
 
 /* ===== src/attn.h ===== */
@@ -1440,33 +1462,35 @@ void cmol_matmul_neon_dotprod(float *out, const void *a, const float *b,
  */
 
 /*
- * cmol_attn_forward — one attention sub-layer for token at position `pos`.
+ * cmol_attn_forward — one attention sub-layer for `n` tokens from position `pos`.
  *
  * Steps performed:
  *   1. Q, K, V projections (quantised matmul via kn->matmul)
  *   2. Optional QK-norm (blk.{layer}.attn_q_norm / attn_k_norm, SmolLM3)
  *   3. RoPE — skipped for NoPE layers (no_rope_layer_interval)
- *   4. Write K, V into kvcache at position `pos`
- *   5. GQA scaled dot-product attention over [0 .. pos]
+ *   4. Write K, V of all n tokens into kvcache from position `pos`
+ *   5. GQA scaled dot-product attention, each token over [0 .. its position]
  *   6. Output projection (attn_output.weight) into `out`
  *
- * Buffer sizes (in floats):
- *   q       [hp->n_heads * hp->d_head]     (d_model for most models)
- *   k_buf   [hp->n_kv_heads * hp->d_head]
- *   v_buf   [hp->n_kv_heads * hp->d_head]
+ * Buffer sizes (in floats; one token after the other):
+ *   xnorm   [n][hp->d_model]
+ *   q       [n][hp->n_heads * hp->d_head]  (d_model for most models)
+ *   k_buf   [n][hp->n_kv_heads * hp->d_head]
+ *   v_buf   [n][hp->n_kv_heads * hp->d_head]
  *   scores  [kvcache->max_tokens]
- *   out     [hp->d_model]
+ *   out     [n][hp->d_model]
  */
 void cmol_attn_forward(const cmol_hparams_t *hp,
                         const cmol_kernels_t *kn,
                         int                   layer,
                         int                   pos,
-                        const float          *xnorm,  /* [d_model] RMSNorm'd */
-                        float                *q,      /* [heads*d_head] scratch */
-                        float                *k_buf,  /* [kv_dim]  scratch   */
-                        float                *v_buf,  /* [kv_dim]  scratch   */
-                        float                *scores, /* [max_ctx] scratch   */
-                        float                *out,    /* [d_model] result    */
+                        int                   n,
+                        const float          *xnorm,  /* RMSNorm'd */
+                        float                *q,      /* scratch   */
+                        float                *k_buf,  /* scratch   */
+                        float                *v_buf,  /* scratch   */
+                        float                *scores, /* scratch   */
+                        float                *out,    /* result    */
                         cmol_kvcache_t       *kvcache,
                         cmol_tensor_t        *tensors,
                         int                   n_tensors);
@@ -1507,14 +1531,16 @@ float *cmol_model_forward(const cmol_model_t  *model,
 /*
  * cmol_model_prefill — as cmol_model_forward, but only fills the KV cache:
  * skips the final norm and LM head.  For prompt tokens before the last one.
+ * Reads n tokens at once; n may not exceed the `batch` of cmol_scratch_floats.
  */
 cmol_err_t cmol_model_prefill(const cmol_model_t  *model,
                               struct cmol_session *session,
-                              int32_t              token,
+                              const int32_t       *tokens,
+                              int                  n,
                               int                  pos);
 
 /* Floats needed in session->scratch (layout: see model.c). */
-size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx);
+size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx, int batch);
 
 /* ---- Primitive ops exposed for unit testing --------------------------- */
 
@@ -3634,6 +3660,12 @@ static inline int block_params(cmol_dtype_t dtype, size_t *bsz) {
     }
 }
 
+/* The formats that the integer kernels handle. */
+static inline int is_quantised(cmol_dtype_t dtype) {
+    return dtype == CMOL_DTYPE_Q5_0 || dtype == CMOL_DTYPE_Q8_0 ||
+           dtype == CMOL_DTYPE_Q4_K || dtype == CMOL_DTYPE_Q6_K;
+}
+
 /* Dequantise one block at address `blk` of `dtype` into `tmp`.
  * Assumes `blk` is correctly aligned (it comes from the GGUF mmap). */
 static inline void dequant_block(const void *blk, float *tmp, cmol_dtype_t dtype) {
@@ -3715,13 +3747,25 @@ void cmol_matmul_scalar(float *out, const void *a, const float *b,
  * Assumes little-endian, like the rest of the GGUF code.
  * ====================================================================== */
 
-#define INT_CHUNK 2048 /* activation values per pass; multiple of 256 */
+/* Activation values per pass and token; multiples of 256.  Four tokens at once
+ * get fewer, to save stack: 2.25 bytes per value and token. */
+#define INT_CHUNK  2048
+#define INT_CHUNK4 1024
 
+/* N tokens, interleaved: q holds 4 values of each token in turn. */
 typedef struct {
-    float   d[INT_CHUNK / 32];     /* scale per 32 (Q5_0/Q8_0) or 256 values */
-    int16_t sums[INT_CHUNK / 16];  /* sum of each 16 values                  */
-    int16_t q[INT_CHUNK];          /* int8 range; order within 4: INT_SLOT   */
+    float   *d;     /* scale per 32 (Q5_0/Q8_0) or 256 values */
+    int16_t *sums;  /* sum of each 16 values                  */
+    int16_t *q;     /* int8 range; order within 4: INT_SLOT   */
 } int_act_t;
+
+/* The row functions are written for N tokens and compiled for 1 and 4. */
+#if defined(__GNUC__)
+#  define INT_ROW static inline __attribute__((always_inline))
+#else
+#  define INT_ROW static inline
+#endif
+#define EACH_TOKEN(t, N) for (t = 0; t < (N); t++)
 
 static inline uint32_t int_load32(const void *p) {
     uint32_t w;
@@ -3732,6 +3776,7 @@ static inline uint32_t int_load32(const void *p) {
 #if defined(__ARM_FEATURE_SIMD32) && defined(__GNUC__)
 
 #define INT_KERNEL_NAME "int-smlad"
+#define INT_MATMUL4 cmol_matmul4_int /* half the instructions per value */
 /* ARM11 has no hardware prefetcher: ~25% less time on a Pi Zero, flat from 96
  * to 256 bytes ahead.  Gains nothing, or slows things down, on an Apple M1. */
 #define INT_PREFETCH(p) __builtin_prefetch((const char *)(p) + 128)
@@ -3753,6 +3798,7 @@ static inline int32_t int_dot4(int32_t acc, uint32_t v, const int16_t *x) {
 #else
 
 #define INT_KERNEL_NAME "int"
+#define INT_MATMUL4 NULL /* compilers vectorise the code for one token better */
 #define INT_PREFETCH(p) ((void)0)
 #define INT_SLOT(j) (j)
 
@@ -3765,7 +3811,9 @@ static inline int32_t int_dot4(int32_t acc, uint32_t v, const int16_t *x) {
 
 #endif
 
-static void int_quantise_act(int_act_t *act, const float *x, int len, int bs) {
+/* Quantise token t of N. */
+static void int_quantise_act(const int_act_t *act, const float *x, int len, int bs,
+                             int t, int N) {
     int i, j;
     for (i = 0; i < len; i += bs) {
         float amax = 0.0f, inv;
@@ -3774,35 +3822,41 @@ static void int_quantise_act(int_act_t *act, const float *x, int len, int bs) {
             if (v > amax) amax = v;
         }
         inv = amax > 0.0f ? 127.0f / amax : 0.0f;
-        act->d[i / bs] = amax / 127.0f;
+        act->d[i / bs * N + t] = amax / 127.0f;
         for (j = 0; j < bs; j++) {
             float v = x[i + j] * inv;
-            act->q[i + INT_SLOT(j)] = (int16_t)(v + (v < 0.0f ? -0.5f : 0.5f));
+            act->q[(i + (j & ~3)) * N + 4 * t + INT_SLOT(j & 3)] =
+                (int16_t)(v + (v < 0.0f ? -0.5f : 0.5f));
         }
     }
     for (i = 0; i < len; i += 16) {
         int32_t s = 0;
-        for (j = 0; j < 16; j++) s += act->q[i + j];
-        act->sums[i / 16] = (int16_t)s;
+        for (j = 0; j < 16; j++) s += act->q[(i + (j & ~3)) * N + 4 * t + (j & 3)];
+        act->sums[i / 16 * N + t] = (int16_t)s;
     }
 }
 
-static float int_row_q8_0(const q8_0_block_t *w, const int_act_t *act, int nb) {
+INT_ROW void int_row_q8_0(const q8_0_block_t *w, const int_act_t *act, int nb,
+                          float *acc, const int N) {
     const int16_t *x = act->q, *sums = act->sums;
-    float acc = 0.0f;
-    int   i, j;
-    for (i = 0; i < nb; i++, x += 32, sums += 2) {
-        int32_t s = 0;
+    int i, j, t;
+    for (i = 0; i < nb; i++, x += 32 * N, sums += 2 * N) {
+        int32_t s[4] = { 0 };
+        float   d    = f16_to_f32(w[i].d);
         INT_PREFETCH(w + i);
-        for (j = 0; j < 32; j += 4)
-            s = int_dot4(s, int_load32(w[i].qs + j) ^ 0x80808080u, x + j);
-        s   -= 128 * (sums[0] + sums[1]);
-        acc += f16_to_f32(w[i].d) * act->d[i] * (float)s;
+        for (j = 0; j < 32; j += 4) {
+            uint32_t v = int_load32(w[i].qs + j) ^ 0x80808080u;
+            EACH_TOKEN(t, N) s[t] = int_dot4(s[t], v, x + j * N + 4 * t);
+        }
+        EACH_TOKEN(t, N) {
+            s[t]   -= 128 * (sums[t] + sums[N + t]);
+            acc[t] += d * act->d[i * N + t] * (float)s[t];
+        }
     }
-    return acc;
 }
 
-static float int_row_q5_0(const q5_0_block_t *w, const int_act_t *act, int nb) {
+INT_ROW void int_row_q5_0(const q5_0_block_t *w, const int_act_t *act, int nb,
+                          float *acc, const int N) {
     /* four bits -> bit 4 of four bytes */
     static const uint32_t bit4[16] = {
         0x00000000u, 0x00000010u, 0x00001000u, 0x00001010u,
@@ -3811,121 +3865,144 @@ static float int_row_q5_0(const q5_0_block_t *w, const int_act_t *act, int nb) {
         0x10100000u, 0x10100010u, 0x10101000u, 0x10101010u,
     };
     const int16_t *x = act->q, *sums = act->sums;
-    float acc = 0.0f;
-    int   i, j;
-    for (i = 0; i < nb; i++, x += 32, sums += 2) {
-        uint32_t qh = int_load32(w[i].qh);
-        int32_t  lo = 0, hi = 0;
+    int i, j, t;
+    for (i = 0; i < nb; i++, x += 32 * N, sums += 2 * N) {
+        uint32_t qh   = int_load32(w[i].qh);
+        int32_t  s[4] = { 0 };
+        float    d    = f16_to_f32(w[i].d);
         INT_PREFETCH(w + i);
         for (j = 0; j < 16; j += 4, qh >>= 4) {
-            uint32_t q = int_load32(w[i].qs + j);
-            lo = int_dot4(lo, ( q       & 0x0F0F0F0Fu) | bit4[ qh        & 15u], x + j);
-            hi = int_dot4(hi, ((q >> 4) & 0x0F0F0F0Fu) | bit4[(qh >> 16) & 15u], x + j + 16);
+            uint32_t q  = int_load32(w[i].qs + j);
+            uint32_t lo = ( q       & 0x0F0F0F0Fu) | bit4[ qh        & 15u];
+            uint32_t hi = ((q >> 4) & 0x0F0F0F0Fu) | bit4[(qh >> 16) & 15u];
+            EACH_TOKEN(t, N) s[t] = int_dot4(s[t], lo, x + j * N + 4 * t);
+            EACH_TOKEN(t, N) s[t] = int_dot4(s[t], hi, x + (j + 16) * N + 4 * t);
         }
-        lo  += hi - 16 * (sums[0] + sums[1]);
-        acc += f16_to_f32(w[i].d) * act->d[i] * (float)lo;
+        EACH_TOKEN(t, N) {
+            s[t]   -= 16 * (sums[t] + sums[N + t]);
+            acc[t] += d * act->d[i * N + t] * (float)s[t];
+        }
     }
-    return acc;
 }
 
-static float int_row_q4_k(const q4_k_block_t *w, const int_act_t *act, int nb) {
+INT_ROW void int_row_q4_k(const q4_k_block_t *w, const int_act_t *act, int nb,
+                          float *acc, const int N) {
     const int16_t *x = act->q, *sums = act->sums;
-    float acc = 0.0f;
-    int   i, p, j;
+    int i, p, j, t;
     for (i = 0; i < nb; i++) {
-        int32_t dot = 0, mins = 0;
-        for (p = 0; p < 4; p++, x += 64, sums += 4) {
+        int32_t dot[4] = { 0 }, mins[4] = { 0 };
+        float   d = f16_to_f32(w[i].d), dmin = f16_to_f32(w[i].dmin);
+        for (p = 0; p < 4; p++, x += 64 * N, sums += 4 * N) {
             const uint8_t *qs = w[i].qs + p * 32;
-            int32_t lo = 0, hi = 0;
+            int32_t lo[4] = { 0 }, hi[4] = { 0 };
             uint8_t sc0, mn0, sc1, mn1;
             INT_PREFETCH(qs);
             q4k_get_scale_min(2 * p,     w[i].scales, &sc0, &mn0);
             q4k_get_scale_min(2 * p + 1, w[i].scales, &sc1, &mn1);
             for (j = 0; j < 32; j += 4) {
-                uint32_t q = int_load32(qs + j);
-                lo = int_dot4(lo,  q       & 0x0F0F0F0Fu, x + j);
-                hi = int_dot4(hi, (q >> 4) & 0x0F0F0F0Fu, x + j + 32);
+                uint32_t q  = int_load32(qs + j);
+                uint32_t v0 = q & 0x0F0F0F0Fu, v1 = (q >> 4) & 0x0F0F0F0Fu;
+                EACH_TOKEN(t, N) lo[t] = int_dot4(lo[t], v0, x + j * N + 4 * t);
+                EACH_TOKEN(t, N) hi[t] = int_dot4(hi[t], v1, x + (j + 32) * N + 4 * t);
             }
-            dot  += lo * sc0 + hi * sc1;
-            mins += (sums[0] + sums[1]) * mn0 + (sums[2] + sums[3]) * mn1;
+            EACH_TOKEN(t, N) {
+                dot[t]  += lo[t] * sc0 + hi[t] * sc1;
+                mins[t] += (sums[t]         + sums[N + t])     * mn0
+                         + (sums[2 * N + t] + sums[3 * N + t]) * mn1;
+            }
         }
-        acc += act->d[i] * (f16_to_f32(w[i].d) * (float)dot
-                            - f16_to_f32(w[i].dmin) * (float)mins);
+        EACH_TOKEN(t, N)
+            acc[t] += act->d[i * N + t] * (d * (float)dot[t] - dmin * (float)mins[t]);
     }
-    return acc;
 }
 
-static float int_row_q6_k(const q6_k_block_t *w, const int_act_t *act, int nb) {
+INT_ROW void int_row_q6_k(const q6_k_block_t *w, const int_act_t *act, int nb,
+                          float *acc, const int N) {
     const uint32_t m4 = 0x0F0F0F0Fu, m2 = 0x30303030u;
     const int16_t *x = act->q, *sums = act->sums;
-    float acc = 0.0f;
-    int   i, g, j;
-    for (i = 0; i < nb; i++, x += 256, sums += 16) {
-        int32_t dot = 0;
+    int i, g, j, t;
+    for (i = 0; i < nb; i++, x += 256 * N, sums += 16 * N) {
+        int32_t dot[4] = { 0 };
+        float   d = f16_to_f32(w[i].d);
         /* 4 groups of 16 columns; each column holds 4 values (see dequant). */
         for (g = 0; g < 4; g++) {
             const uint8_t *ql = w[i].ql + (g >> 1) * 64 + (g & 1) * 16;
             const uint8_t *qh = w[i].qh + g * 16;
             int            s0 = (g >> 1) * 8 + (g & 1);  /* first 16-value run */
-            const int16_t *xg = x + s0 * 16;
-            const int16_t *sm = sums + s0;
+            const int16_t *xg = x + s0 * 16 * N;
+            const int16_t *sm = sums + s0 * N;
             const int8_t  *sc = w[i].scales + s0;
-            int32_t        a = 0, b = 0, c = 0, d = 0;
+            int32_t        s[4][4] = { { 0 } };
             INT_PREFETCH(ql);
             INT_PREFETCH(ql + 32);
             INT_PREFETCH(qh);
             for (j = 0; j < 16; j += 4) {
                 uint32_t l0 = int_load32(ql + j), l1 = int_load32(ql + j + 32);
                 uint32_t h  = int_load32(qh + j);
-                a = int_dot4(a, ( l0       & m4) | ((h << 4) & m2), xg + j);
-                b = int_dot4(b, ( l1       & m4) | ((h << 2) & m2), xg + j + 32);
-                c = int_dot4(c, ((l0 >> 4) & m4) | ( h       & m2), xg + j + 64);
-                d = int_dot4(d, ((l1 >> 4) & m4) | ((h >> 2) & m2), xg + j + 96);
+                uint32_t v0 = ( l0       & m4) | ((h << 4) & m2);
+                uint32_t v1 = ( l1       & m4) | ((h << 2) & m2);
+                uint32_t v2 = ((l0 >> 4) & m4) | ( h       & m2);
+                uint32_t v3 = ((l1 >> 4) & m4) | ((h >> 2) & m2);
+                EACH_TOKEN(t, N) s[0][t] = int_dot4(s[0][t], v0, xg + (j)      * N + 4 * t);
+                EACH_TOKEN(t, N) s[1][t] = int_dot4(s[1][t], v1, xg + (j + 32) * N + 4 * t);
+                EACH_TOKEN(t, N) s[2][t] = int_dot4(s[2][t], v2, xg + (j + 64) * N + 4 * t);
+                EACH_TOKEN(t, N) s[3][t] = int_dot4(s[3][t], v3, xg + (j + 96) * N + 4 * t);
             }
-            dot += sc[0] * (a - 32 * sm[0]) + sc[2] * (b - 32 * sm[2])
-                 + sc[4] * (c - 32 * sm[4]) + sc[6] * (d - 32 * sm[6]);
+            for (j = 0; j < 4; j++)
+                EACH_TOKEN(t, N)
+                    dot[t] += sc[2 * j] * (s[j][t] - 32 * sm[2 * j * N + t]);
         }
-        acc += act->d[i] * f16_to_f32(w[i].d) * (float)dot;
+        EACH_TOKEN(t, N) acc[t] += act->d[i * N + t] * d * (float)dot[t];
     }
-    return acc;
+}
+
+INT_ROW void int_matmul(float *out, const void *a, const float *b, int m, int k,
+                        cmol_dtype_t dtype, const int_act_t *act, int chunk,
+                        const int N) {
+    size_t bsz;
+    int    bs        = block_params(dtype, &bsz), used = k - k % bs, k0, mi, t;
+    size_t row_bytes = (size_t)(k / bs) * bsz;
+
+    for (mi = 0; mi < m * N; mi++) out[mi] = 0.0f;
+
+    for (k0 = 0; k0 < used; k0 += chunk) {
+        int            len = used - k0 < chunk ? used - k0 : chunk;
+        int            nb  = len / bs;
+        const uint8_t *w   = (const uint8_t *)a + (size_t)(k0 / bs) * bsz;
+
+        EACH_TOKEN(t, N)
+            int_quantise_act(act, b + (size_t)t * k + k0, len, bs, t, N);
+        for (mi = 0; mi < m; mi++, w += row_bytes) {
+            float acc[4] = { 0.0f };
+            switch (dtype) {
+            case CMOL_DTYPE_Q5_0: int_row_q5_0((const q5_0_block_t *)w, act, nb, acc, N); break;
+            case CMOL_DTYPE_Q8_0: int_row_q8_0((const q8_0_block_t *)w, act, nb, acc, N); break;
+            case CMOL_DTYPE_Q4_K: int_row_q4_k((const q4_k_block_t *)w, act, nb, acc, N); break;
+            case CMOL_DTYPE_Q6_K: int_row_q6_k((const q6_k_block_t *)w, act, nb, acc, N); break;
+            default: break;
+            }
+            EACH_TOKEN(t, N) out[(size_t)t * m + mi] += acc[t];
+        }
+    }
 }
 
 void cmol_matmul_int(float *out, const void *a, const float *b,
                       int m, int k, int n, cmol_dtype_t dtype) {
-    size_t    bsz, row_bytes;
-    int       bs = block_params(dtype, &bsz);
+    float     d[INT_CHUNK / 32];
+    int16_t   sums[INT_CHUNK / 16], q[INT_CHUNK];
     int_act_t act;
-    int       k0, mi;
+    act.d = d; act.sums = sums; act.q = q;
+    if (n != 1 || !is_quantised(dtype)) cmol_matmul_scalar(out, a, b, m, k, n, dtype);
+    else int_matmul(out, a, b, m, k, dtype, &act, INT_CHUNK, 1);
+}
 
-    if (n != 1 || bs <= 1) {
-        cmol_matmul_scalar(out, a, b, m, k, n, dtype);
-        return;
-    }
-
-    row_bytes = (size_t)(k / bs) * bsz;
-    k -= k % bs;
-    for (mi = 0; mi < m; mi++) out[mi] = 0.0f;
-
-    for (k0 = 0; k0 < k; k0 += INT_CHUNK) {
-        int            len = k - k0 < INT_CHUNK ? k - k0 : INT_CHUNK;
-        int            nb  = len / bs;
-        const uint8_t *w   = (const uint8_t *)a + (size_t)(k0 / bs) * bsz;
-
-        int_quantise_act(&act, b + k0, len, bs);
-        for (mi = 0; mi < m; mi++, w += row_bytes) {
-            switch (dtype) {
-            case CMOL_DTYPE_Q5_0:
-                out[mi] += int_row_q5_0((const q5_0_block_t *)w, &act, nb); break;
-            case CMOL_DTYPE_Q8_0:
-                out[mi] += int_row_q8_0((const q8_0_block_t *)w, &act, nb); break;
-            case CMOL_DTYPE_Q4_K:
-                out[mi] += int_row_q4_k((const q4_k_block_t *)w, &act, nb); break;
-            case CMOL_DTYPE_Q6_K:
-                out[mi] += int_row_q6_k((const q6_k_block_t *)w, &act, nb); break;
-            default: break;
-            }
-        }
-    }
+void cmol_matmul4_int(float *out, const void *a, const float *b,
+                       int m, int k, cmol_dtype_t dtype) {
+    float     d[4 * INT_CHUNK4 / 32];
+    int16_t   sums[4 * INT_CHUNK4 / 16], q[4 * INT_CHUNK4];
+    int_act_t act;
+    act.d = d; act.sums = sums; act.q = q;
+    int_matmul(out, a, b, m, k, dtype, &act, INT_CHUNK4, 4);
 }
 
 /* =========================================================================
@@ -4224,8 +4301,9 @@ static void matmul_neon_f32(float *out, const void *a, const float *b,
  * per call, then every weight row is an int8 dot product.  The activation is
  * processed in chunks so its buffer stays small and on the stack.
  *
- * The row functions are generated twice from one macro body because SDOT needs
- * a per-function target attribute; everything else is shared baseline NEON.
+ * The row functions come from one macro body: with and without SDOT, which needs
+ * a per-function target attribute, and for N = 1 or 4 tokens at once.  Four
+ * tokens share the unpacking of the weights.
  * ====================================================================== */
 
 /* Activation values per pass; multiple of 256.  Rows longer than this are read
@@ -4238,12 +4316,15 @@ static void matmul_neon_f32(float *out, const void *a, const float *b,
 #else
 #  define NEON_CHUNK 2048
 #endif
-typedef char chk_neon_chunk[(NEON_CHUNK > 0 && NEON_CHUNK % 256 == 0) ? 1 : -1];
+/* The same for four tokens at once, per token. */
+#define NEON_CHUNK4 (NEON_CHUNK > 2048 ? NEON_CHUNK / 2 : NEON_CHUNK)
+typedef char chk_neon_chunk[(NEON_CHUNK > 0 && NEON_CHUNK % 256 == 0 &&
+                             NEON_CHUNK4 % 256 == 0) ? 1 : -1];
 
 typedef struct {
-    float   d[NEON_CHUNK / 32];     /* scale per 32 (Q5_0/Q8_0) or 256 values */
-    int16_t sums[NEON_CHUNK / 16];  /* sum of each 16 values (Q4_K/Q6_K only) */
-    int8_t  q[NEON_CHUNK];
+    float   *d;     /* scale per 32 (Q5_0/Q8_0) or 256 values */
+    int16_t *sums;  /* sum of each 16 values (Q4_K/Q6_K only) */
+    int8_t  *q;
 } neon_act_t;
 
 static inline int32_t neon_hsum_s32(int32x4_t v) {
@@ -4297,7 +4378,7 @@ static inline int32x4_t neon_round_s32(float32x4_t v) {
 }
 
 /* Quantise `len` floats to int8, one symmetric scale per `bs` values. */
-static void neon_quantise_act(neon_act_t *act, const float *x, int len, int bs) {
+static void neon_quantise_act(const neon_act_t *act, const float *x, int len, int bs) {
     int i, j;
     for (i = 0; i < len; i += bs) {
         float32x4_t mx = vdupq_n_f32(0.0f);
@@ -4341,117 +4422,136 @@ static inline int32x4_t neon_dot_mull(int32x4_t acc, int8x16_t a, int8x16_t b) {
     return vpadalq_s16(acc, vmull_s8(vget_high_s8(a), vget_high_s8(b)));
 }
 
-#define NEON_DEFINE_INT_KERNEL(SUFFIX, TARGET, DOT)                            \
+#define NEON_DEFINE_INT_KERNEL(SUFFIX, TARGET, DOT, N, CHUNK)                  \
                                                                                \
-TARGET static float neon_row_q8_0_##SUFFIX(const q8_0_block_t *w,              \
-                                           const neon_act_t *act, int nb) {    \
-    float32x4_t acc = vdupq_n_f32(0.0f);                                       \
-    int i;                                                                     \
+TARGET static void neon_row_q8_0_##SUFFIX(const q8_0_block_t *w,               \
+                                const neon_act_t *act, int nb, float *out) {   \
+    float32x4_t acc[N];                                                        \
+    int i, t;                                                                  \
+    EACH_TOKEN(t, N) acc[t] = vdupq_n_f32(0.0f);                               \
     for (i = 0; i < nb; i++) {                                                 \
-        const int8_t *x = act->q + i * 32;                                     \
-        int32x4_t s = vdupq_n_s32(0);                                          \
-        s = DOT(s, vld1q_s8(w[i].qs),      vld1q_s8(x));                       \
-        s = DOT(s, vld1q_s8(w[i].qs + 16), vld1q_s8(x + 16));                  \
-        acc = vmlaq_n_f32(acc, vcvtq_f32_s32(s), neon_f16(w[i].d) * act->d[i]);\
+        int8x16_t w0 = vld1q_s8(w[i].qs), w1 = vld1q_s8(w[i].qs + 16);         \
+        float     d  = neon_f16(w[i].d);                                       \
+        EACH_TOKEN(t, N) {                                                     \
+            const int8_t *x = act[t].q + i * 32;                               \
+            int32x4_t s = vdupq_n_s32(0);                                      \
+            s = DOT(s, w0, vld1q_s8(x));                                       \
+            s = DOT(s, w1, vld1q_s8(x + 16));                                  \
+            acc[t] = vmlaq_n_f32(acc[t], vcvtq_f32_s32(s), d * act[t].d[i]);   \
+        }                                                                      \
     }                                                                          \
-    return neon_hsum_f32(acc);                                                 \
+    EACH_TOKEN(t, N) out[t] = neon_hsum_f32(acc[t]);                           \
 }                                                                              \
                                                                                \
-TARGET static float neon_row_q5_0_##SUFFIX(const q5_0_block_t *w,              \
-                                           const neon_act_t *act, int nb) {    \
+TARGET static void neon_row_q5_0_##SUFFIX(const q5_0_block_t *w,               \
+                                const neon_act_t *act, int nb, float *out) {   \
     const uint8x16_t m4 = vdupq_n_u8(0x0F);                                    \
-    float32x4_t acc = vdupq_n_f32(0.0f);                                       \
-    int i;                                                                     \
+    float32x4_t acc[N];                                                        \
+    int i, t;                                                                  \
+    EACH_TOKEN(t, N) acc[t] = vdupq_n_f32(0.0f);                               \
     for (i = 0; i < nb; i++) {                                                 \
-        const int8_t  *x  = act->q + i * 32;                                   \
         const uint8_t *qh = w[i].qh;                                           \
         uint8x16_t     q  = vreinterpretq_u8_s8(vld1q_s8(w[i].qs));            \
-        int32x4_t      s  = vdupq_n_s32(0);                                    \
-        s = DOT(s, neon_q5_0_unpack(vandq_u8(q, m4),    qh[0], qh[1]),         \
-                vld1q_s8(x));                                                  \
-        s = DOT(s, neon_q5_0_unpack(vshrq_n_u8(q, 4),   qh[2], qh[3]),         \
-                vld1q_s8(x + 16));                                             \
-        acc = vmlaq_n_f32(acc, vcvtq_f32_s32(s), neon_f16(w[i].d) * act->d[i]);\
+        int8x16_t      w0 = neon_q5_0_unpack(vandq_u8(q, m4),  qh[0], qh[1]);  \
+        int8x16_t      w1 = neon_q5_0_unpack(vshrq_n_u8(q, 4), qh[2], qh[3]);  \
+        float          d  = neon_f16(w[i].d);                                  \
+        EACH_TOKEN(t, N) {                                                     \
+            const int8_t *x = act[t].q + i * 32;                               \
+            int32x4_t s = vdupq_n_s32(0);                                      \
+            s = DOT(s, w0, vld1q_s8(x));                                       \
+            s = DOT(s, w1, vld1q_s8(x + 16));                                  \
+            acc[t] = vmlaq_n_f32(acc[t], vcvtq_f32_s32(s), d * act[t].d[i]);   \
+        }                                                                      \
     }                                                                          \
-    return neon_hsum_f32(acc);                                                 \
+    EACH_TOKEN(t, N) out[t] = neon_hsum_f32(acc[t]);                           \
 }                                                                              \
                                                                                \
-TARGET static float neon_row_q4_k_##SUFFIX(const q4_k_block_t *w,              \
-                                           const neon_act_t *act, int nb) {    \
+TARGET static void neon_row_q4_k_##SUFFIX(const q4_k_block_t *w,               \
+                                const neon_act_t *act, int nb, float *out) {   \
     const uint8x16_t m4 = vdupq_n_u8(0x0F);                                    \
-    float acc = 0.0f;                                                          \
-    int i, p;                                                                  \
+    int i, p, t;                                                               \
+    EACH_TOKEN(t, N) out[t] = 0.0f;                                            \
     for (i = 0; i < nb; i++) {                                                 \
-        const int8_t *x   = act->q + i * 256;                                  \
-        int32x4_t     dot = vdupq_n_s32(0), min;                               \
-        uint8_t       sm[16];                                                  \
-        int16x8_t     mn, run;                                                 \
+        int32x4_t dot[N];                                                      \
+        uint8_t   sm[16];                                                      \
+        int16x8_t mn;                                                          \
+        float     d = neon_f16(w[i].d), dmin = neon_f16(w[i].dmin);            \
         q4k_get_scales_mins(w[i].scales, sm);                                  \
-        mn  = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(sm + 8)));                \
-        run = neon_pair_sums(act->sums + i * 16);                              \
-        min = vmull_s16(vget_low_s16(mn), vget_low_s16(run));                  \
-        min = vmlal_s16(min, vget_high_s16(mn), vget_high_s16(run));           \
-        for (p = 0; p < 4; p++, x += 64) {                                     \
+        mn = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(sm + 8)));                 \
+        EACH_TOKEN(t, N) dot[t] = vdupq_n_s32(0);                              \
+        for (p = 0; p < 4; p++) {                                              \
             uint8x16_t q0 = vld1q_u8(w[i].qs + p * 32);                        \
             uint8x16_t q1 = vld1q_u8(w[i].qs + p * 32 + 16);                   \
-            int32x4_t  lo = vdupq_n_s32(0), hi = lo;                           \
-            lo = DOT(lo, vreinterpretq_s8_u8(vandq_u8(q0, m4)), vld1q_s8(x));  \
-            lo = DOT(lo, vreinterpretq_s8_u8(vandq_u8(q1, m4)),                \
-                     vld1q_s8(x + 16));                                        \
-            hi = DOT(hi, vreinterpretq_s8_u8(vshrq_n_u8(q0, 4)),               \
-                     vld1q_s8(x + 32));                                        \
-            hi = DOT(hi, vreinterpretq_s8_u8(vshrq_n_u8(q1, 4)),               \
-                     vld1q_s8(x + 48));                                        \
-            dot = vmlaq_n_s32(dot, lo, sm[2 * p]);                             \
-            dot = vmlaq_n_s32(dot, hi, sm[2 * p + 1]);                         \
+            int8x16_t  w0 = vreinterpretq_s8_u8(vandq_u8(q0, m4));             \
+            int8x16_t  w1 = vreinterpretq_s8_u8(vandq_u8(q1, m4));             \
+            int8x16_t  w2 = vreinterpretq_s8_u8(vshrq_n_u8(q0, 4));            \
+            int8x16_t  w3 = vreinterpretq_s8_u8(vshrq_n_u8(q1, 4));            \
+            EACH_TOKEN(t, N) {                                                 \
+                const int8_t *x = act[t].q + i * 256 + p * 64;                 \
+                int32x4_t lo = vdupq_n_s32(0), hi = lo;                        \
+                lo = DOT(lo, w0, vld1q_s8(x));                                 \
+                lo = DOT(lo, w1, vld1q_s8(x + 16));                            \
+                hi = DOT(hi, w2, vld1q_s8(x + 32));                            \
+                hi = DOT(hi, w3, vld1q_s8(x + 48));                            \
+                dot[t] = vmlaq_n_s32(dot[t], lo, sm[2 * p]);                   \
+                dot[t] = vmlaq_n_s32(dot[t], hi, sm[2 * p + 1]);               \
+            }                                                                  \
         }                                                                      \
-        acc += act->d[i] * (neon_f16(w[i].d) * (float)neon_hsum_s32(dot)       \
-                            - neon_f16(w[i].dmin) * (float)neon_hsum_s32(min));\
+        EACH_TOKEN(t, N) {                                                     \
+            int16x8_t run = neon_pair_sums(act[t].sums + i * 16);              \
+            int32x4_t min = vmull_s16(vget_low_s16(mn), vget_low_s16(run));    \
+            min = vmlal_s16(min, vget_high_s16(mn), vget_high_s16(run));       \
+            out[t] += act[t].d[i] * (d * (float)neon_hsum_s32(dot[t])          \
+                                     - dmin * (float)neon_hsum_s32(min));      \
+        }                                                                      \
     }                                                                          \
-    return acc;                                                                \
 }                                                                              \
                                                                                \
-TARGET static float neon_row_q6_k_##SUFFIX(const q6_k_block_t *w,              \
-                                           const neon_act_t *act, int nb) {    \
+TARGET static void neon_row_q6_k_##SUFFIX(const q6_k_block_t *w,               \
+                                const neon_act_t *act, int nb, float *out) {   \
     const uint8x16_t m4 = vdupq_n_u8(0x0F), m2 = vdupq_n_u8(0x30);             \
     const int32x4_t  z  = vdupq_n_s32(0);                                      \
-    float acc = 0.0f;                                                          \
-    int i, h, j;                                                               \
+    int i, h, j, t;                                                            \
+    EACH_TOKEN(t, N) out[t] = 0.0f;                                            \
     for (i = 0; i < nb; i++) {                                                 \
-        const int8_t *x   = act->q + i * 256;                                  \
-        const int8_t *sc  = w[i].scales;                                       \
-        int32x4_t     dot = z;                                                 \
+        const int8_t *sc = w[i].scales;                                        \
+        int8x16_t     scales = vld1q_s8(sc);                                   \
+        float         d  = neon_f16(w[i].d);                                   \
+        int           at = i * 256;                                            \
+        int32x4_t     dot[N];                                                  \
+        EACH_TOKEN(t, N) dot[t] = z;                                           \
         /* Each half: 64 ql + 32 qh bytes -> 128 values (see dequant). */      \
         for (h = 0; h < 2; h++) {                                              \
-            for (j = 0; j < 2; j++, x += 16, sc++) {                           \
+            for (j = 0; j < 2; j++, at += 16, sc++) {                          \
                 uint8x16_t qh = vld1q_u8(w[i].qh + h * 32 + j * 16);           \
                 uint8x16_t l0 = vld1q_u8(w[i].ql + h * 64 + j * 16);           \
                 uint8x16_t l1 = vld1q_u8(w[i].ql + h * 64 + j * 16 + 32);      \
-                uint8x16_t v0 = vorrq_u8(vandq_u8(l0, m4),                     \
-                                         vandq_u8(vshlq_n_u8(qh, 4), m2));     \
-                uint8x16_t v1 = vorrq_u8(vandq_u8(l1, m4),                     \
-                                         vandq_u8(vshlq_n_u8(qh, 2), m2));     \
-                uint8x16_t v2 = vorrq_u8(vshrq_n_u8(l0, 4), vandq_u8(qh, m2)); \
-                uint8x16_t v3 = vorrq_u8(vshrq_n_u8(l1, 4),                    \
-                                         vandq_u8(vshrq_n_u8(qh, 2), m2));     \
-                dot = vmlaq_n_s32(dot, DOT(z, vreinterpretq_s8_u8(v0),         \
-                                           vld1q_s8(x)),      sc[0]);          \
-                dot = vmlaq_n_s32(dot, DOT(z, vreinterpretq_s8_u8(v1),         \
-                                           vld1q_s8(x + 32)), sc[2]);          \
-                dot = vmlaq_n_s32(dot, DOT(z, vreinterpretq_s8_u8(v2),         \
-                                           vld1q_s8(x + 64)), sc[4]);          \
-                dot = vmlaq_n_s32(dot, DOT(z, vreinterpretq_s8_u8(v3),         \
-                                           vld1q_s8(x + 96)), sc[6]);          \
+                int8x16_t  w0 = vreinterpretq_s8_u8(vorrq_u8(                  \
+                    vandq_u8(l0, m4), vandq_u8(vshlq_n_u8(qh, 4), m2)));       \
+                int8x16_t  w1 = vreinterpretq_s8_u8(vorrq_u8(                  \
+                    vandq_u8(l1, m4), vandq_u8(vshlq_n_u8(qh, 2), m2)));       \
+                int8x16_t  w2 = vreinterpretq_s8_u8(vorrq_u8(                  \
+                    vshrq_n_u8(l0, 4), vandq_u8(qh, m2)));                     \
+                int8x16_t  w3 = vreinterpretq_s8_u8(vorrq_u8(                  \
+                    vshrq_n_u8(l1, 4), vandq_u8(vshrq_n_u8(qh, 2), m2)));      \
+                EACH_TOKEN(t, N) {                                             \
+                    const int8_t *x = act[t].q + at;                           \
+                    int32x4_t     s = dot[t];                                  \
+                    s = vmlaq_n_s32(s, DOT(z, w0, vld1q_s8(x)),      sc[0]);   \
+                    s = vmlaq_n_s32(s, DOT(z, w1, vld1q_s8(x + 32)), sc[2]);   \
+                    s = vmlaq_n_s32(s, DOT(z, w2, vld1q_s8(x + 64)), sc[4]);   \
+                    s = vmlaq_n_s32(s, DOT(z, w3, vld1q_s8(x + 96)), sc[6]);   \
+                    dot[t] = s;                                                \
+                }                                                              \
             }                                                                  \
-            x += 96; sc += 6;                                                  \
+            at += 96; sc += 6;                                                 \
         }                                                                      \
         /* Values are stored +32; remove the bias via the sums. */             \
-        acc += act->d[i] * neon_f16(w[i].d)                                    \
-             * (float)(neon_hsum_s32(dot)                                      \
-                       - 32 * neon_dot_s8_s16(vld1q_s8(w[i].scales),           \
-                                              act->sums + i * 16));            \
+        EACH_TOKEN(t, N)                                                       \
+            out[t] += act[t].d[i] * d                                          \
+                * (float)(neon_hsum_s32(dot[t])                                \
+                          - 32 * neon_dot_s8_s16(scales, act[t].sums + i * 16));\
     }                                                                          \
-    return acc;                                                                \
 }                                                                              \
                                                                                \
 TARGET static void neon_matmul_int_##SUFFIX(float *out, const void *a,         \
@@ -4460,49 +4560,53 @@ TARGET static void neon_matmul_int_##SUFFIX(float *out, const void *a,         \
     size_t     bsz;                                                            \
     int        bs = block_params(dtype, &bsz);                                 \
     size_t     row_bytes = (size_t)(k / bs) * bsz;                             \
-    neon_act_t act;                                                            \
-    int        k0, mi;                                                         \
+    float      d[N][CHUNK / 32];                                               \
+    int16_t    sums[N][CHUNK / 16];                                            \
+    int8_t     q[N][CHUNK];                                                    \
+    neon_act_t act[N];                                                         \
+    int        used = k - k % bs, k0, mi, t;                                   \
                                                                                \
-    k -= k % bs;                                                               \
-    for (mi = 0; mi < m; mi++) out[mi] = 0.0f;                                 \
+    EACH_TOKEN(t, N) {                                                         \
+        act[t].d = d[t]; act[t].sums = sums[t]; act[t].q = q[t];               \
+    }                                                                          \
+    for (mi = 0; mi < m * N; mi++) out[mi] = 0.0f;                             \
                                                                                \
-    for (k0 = 0; k0 < k; k0 += NEON_CHUNK) {                                   \
-        int            len = k - k0 < NEON_CHUNK ? k - k0 : NEON_CHUNK;        \
+    for (k0 = 0; k0 < used; k0 += CHUNK) {                                     \
+        int            len = used - k0 < CHUNK ? used - k0 : CHUNK;            \
         int            nb  = len / bs;                                         \
         const uint8_t *w   = (const uint8_t *)a + (size_t)(k0 / bs) * bsz;     \
                                                                                \
-        neon_quantise_act(&act, b + k0, len, bs);                              \
+        EACH_TOKEN(t, N)                                                       \
+            neon_quantise_act(&act[t], b + (size_t)t * k + k0, len, bs);       \
         for (mi = 0; mi < m; mi++, w += row_bytes) {                           \
+            float sum[N];                                                      \
             switch (dtype) {                                                   \
             case CMOL_DTYPE_Q5_0:                                              \
-                out[mi] += neon_row_q5_0_##SUFFIX((const q5_0_block_t *)w,     \
-                                                  &act, nb); break;            \
+                neon_row_q5_0_##SUFFIX((const q5_0_block_t *)w, act, nb, sum); break;\
             case CMOL_DTYPE_Q8_0:                                              \
-                out[mi] += neon_row_q8_0_##SUFFIX((const q8_0_block_t *)w,     \
-                                                  &act, nb); break;            \
+                neon_row_q8_0_##SUFFIX((const q8_0_block_t *)w, act, nb, sum); break;\
             case CMOL_DTYPE_Q4_K:                                              \
-                out[mi] += neon_row_q4_k_##SUFFIX((const q4_k_block_t *)w,     \
-                                                  &act, nb); break;            \
-            case CMOL_DTYPE_Q6_K:                                              \
-                out[mi] += neon_row_q6_k_##SUFFIX((const q6_k_block_t *)w,     \
-                                                  &act, nb); break;            \
-            default: break;                                                    \
+                neon_row_q4_k_##SUFFIX((const q4_k_block_t *)w, act, nb, sum); break;\
+            default:                                                           \
+                neon_row_q6_k_##SUFFIX((const q6_k_block_t *)w, act, nb, sum); break;\
             }                                                                  \
+            EACH_TOKEN(t, N) out[(size_t)t * m + mi] += sum[t];                \
         }                                                                      \
     }                                                                          \
 }
 
-NEON_DEFINE_INT_KERNEL(mull, , neon_dot_mull)
-
-static inline int neon_use_int(int n, cmol_dtype_t dtype) {
-    return n == 1 && (dtype == CMOL_DTYPE_Q5_0 || dtype == CMOL_DTYPE_Q8_0 ||
-                      dtype == CMOL_DTYPE_Q4_K || dtype == CMOL_DTYPE_Q6_K);
-}
+NEON_DEFINE_INT_KERNEL(mull,  , neon_dot_mull, 1, NEON_CHUNK)
+NEON_DEFINE_INT_KERNEL(mull4, , neon_dot_mull, 4, NEON_CHUNK4)
 
 void cmol_matmul_neon(float *out, const void *a, const float *b,
                        int m, int k, int n, cmol_dtype_t dtype) {
-    if (neon_use_int(n, dtype)) neon_matmul_int_mull(out, a, b, m, k, dtype);
+    if (n == 1 && is_quantised(dtype)) neon_matmul_int_mull(out, a, b, m, k, dtype);
     else                        matmul_neon_f32(out, a, b, m, k, n, dtype);
+}
+
+void cmol_matmul4_neon(float *out, const void *a, const float *b,
+                        int m, int k, cmol_dtype_t dtype) {
+    neon_matmul_int_mull4(out, a, b, m, k, dtype);
 }
 
 #if defined(__aarch64__)
@@ -4517,17 +4621,33 @@ void cmol_matmul_neon(float *out, const void *a, const float *b,
 #  define NEON_TARGET_DOTPROD __attribute__((target("arch=armv8.2-a+dotprod")))
 #endif
 
-NEON_DEFINE_INT_KERNEL(sdot, NEON_TARGET_DOTPROD, vdotq_s32)
+NEON_DEFINE_INT_KERNEL(sdot,  NEON_TARGET_DOTPROD, vdotq_s32, 1, NEON_CHUNK)
+NEON_DEFINE_INT_KERNEL(sdot4, NEON_TARGET_DOTPROD, vdotq_s32, 4, NEON_CHUNK4)
 
 void cmol_matmul_neon_dotprod(float *out, const void *a, const float *b,
                                int m, int k, int n, cmol_dtype_t dtype) {
-    if (neon_use_int(n, dtype)) neon_matmul_int_sdot(out, a, b, m, k, dtype);
+    if (n == 1 && is_quantised(dtype)) neon_matmul_int_sdot(out, a, b, m, k, dtype);
     else                        matmul_neon_f32(out, a, b, m, k, n, dtype);
+}
+
+void cmol_matmul4_neon_dotprod(float *out, const void *a, const float *b,
+                                int m, int k, cmol_dtype_t dtype) {
+    neon_matmul_int_sdot4(out, a, b, m, k, dtype);
 }
 
 #endif /* __aarch64__ */
 
 #endif /* ARM_NEON */
+
+void cmol_matmul_tokens(const cmol_kernels_t *kn, float *out, const void *a,
+                        const float *b, int m, int k, int n, cmol_dtype_t dtype) {
+    int t = 0;
+    if (kn->matmul4 && is_quantised(dtype))
+        for (; t + 4 <= n; t += 4)
+            kn->matmul4(out + (size_t)t * m, a, b + (size_t)t * k, m, k, dtype);
+    for (; t < n; t++)
+        kn->matmul(out + (size_t)t * m, a, b + (size_t)t * k, m, k, 1, dtype);
+}
 
 /* =========================================================================
  * cmol_kernels_select
@@ -4539,6 +4659,7 @@ void cmol_matmul_neon_dotprod(float *out, const void *a, const float *b,
 cmol_kernels_t cmol_kernels_select(void) {
     cmol_kernels_t kn;
     cmol_cpu_t     cpu = cmol_detect_cpu();
+    kn.matmul4 = NULL;
 
 #if defined(__x86_64__) || defined(_M_X64)
     if (cpu.avx512f) {
@@ -4557,20 +4678,23 @@ cmol_kernels_t cmol_kernels_select(void) {
     if (cpu.neon) {
 #if defined(__aarch64__)
         if (cpu.dotprod) {
-            kn.matmul = cmol_matmul_neon_dotprod;
-            kn.name   = "neon-dotprod";
+            kn.matmul  = cmol_matmul_neon_dotprod;
+            kn.matmul4 = cmol_matmul4_neon_dotprod;
+            kn.name    = "neon-dotprod";
             return kn;
         }
 #endif
-        kn.matmul = cmol_matmul_neon;
-        kn.name   = "neon";
+        kn.matmul  = cmol_matmul_neon;
+        kn.matmul4 = cmol_matmul4_neon;
+        kn.name    = "neon";
         return kn;
     }
 #endif
 
     (void)cpu;
-    kn.matmul = cmol_matmul_int;
-    kn.name   = INT_KERNEL_NAME;
+    kn.matmul  = cmol_matmul_int;
+    kn.matmul4 = INT_MATMUL4;
+    kn.name    = INT_KERNEL_NAME;
     return kn;
 }
 
@@ -4584,7 +4708,7 @@ cmol_kernels_t cmol_kernels_select(void) {
  *   cmol_softmax     — numerically stable softmax
  *   cmol_swiglu      — SiLU(gate) * up  (SwiGLU activation)
  *   cmol_rope_apply  — rotary position encoding (LLaMA NORM style: adjacent pairs)
- *   cmol_model_forward — full N-layer transformer pass for one token
+ *   cmol_model_forward — full N-layer transformer pass
  *
  * Tensor naming convention (matches llama.cpp GGUF output):
  *   token_embd.weight          blk.{i}.attn_norm.weight
@@ -4595,7 +4719,8 @@ cmol_kernels_t cmol_kernels_select(void) {
  *                              blk.{i}.attn_k_norm.weight (optional, SmolLM3)
  *                              blk.{i}.ffn_gate.weight / ffn_up / ffn_down
  *
- * Scratch layout, in order (floats; size in cmol_scratch_floats):
+ * Scratch layout, in order (floats; size in cmol_scratch_floats).  All but
+ * scores and logits hold n tokens, one after the other:
  *   x[d_model]              residual stream
  *   xnorm[d_model]          post-RMSNorm temp
  *   q[n_heads*d_head]       Q projection, then concatenated attention output
@@ -4739,30 +4864,30 @@ void cmol_rope_apply_split(float *q, float *k,
     rope_rotate(k, n_kv_heads, head_dim, pos, freq_base, 1);
 }
 
-size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx) {
-    return 3u * (size_t)hp->d_model
+size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx, int batch) {
+    size_t per_token = 3u * (size_t)hp->d_model
          + (size_t)hp->n_heads * (size_t)hp->d_head
          + 2u * (size_t)hp->n_kv_heads * (size_t)hp->d_head
-         + (size_t)max_ctx
-         + 2u * (size_t)hp->d_ffn
-         + (size_t)hp->vocab_size;
+         + 2u * (size_t)hp->d_ffn;
+    return (size_t)batch * per_token + (size_t)max_ctx + (size_t)hp->vocab_size;
 }
 
 /* =========================================================================
  * cmol_model_forward / cmol_model_prefill
  *
- * Transformer forward pass for one token at position `pos`.
- * Returns a pointer to logits[vocab_size] in session->scratch, or NULL if any
- * required tensor is missing.  With want_logits == 0 the logits are not
+ * Transformer forward pass for n tokens from position `pos`.
+ * Returns a pointer to the last token's logits[vocab_size] in session->scratch,
+ * or NULL if any required tensor is missing.  With want_logits == 0 the logits are not
  * computed and the returned pointer only signals success.
  * ====================================================================== */
 
 static float *model_run(const cmol_model_t  *model,
                         struct cmol_session *session,
-                        int32_t              token,
+                        const int32_t       *tokens,
+                        int                  n,
                         int                  pos,
                         int                  want_logits) {
-    if (!model || !session) return NULL;
+    if (!model || !session || n < 1) return NULL;
 
     const cmol_hparams_t *hp       = &model->hparams;
     const cmol_kernels_t *kn       = &model->kernels;
@@ -4774,21 +4899,21 @@ static float *model_run(const cmol_model_t  *model,
     int kv    = hp->n_kv_heads * hp->d_head;
     int ctx   = kvcache->max_tokens;
     int d_ffn = hp->d_ffn;
-    int i;
+    int i, t;
     float residual = hp->residual_scale != 0.0f ? hp->residual_scale : 1.0f;
 
     /* Scratch layout (see file-top comment for the full table) */
     float *scratch   = session->scratch;
     float *x         = scratch;                           /* [d]       */
-    float *xnorm     = x       + d;                      /* [d]       */
-    float *q_buf     = xnorm   + d;                      /* [heads*d_head] */
-    float *k_buf     = q_buf   + hp->n_heads * hp->d_head;                    /* [kv]      */
-    float *v_buf     = k_buf   + kv;                     /* [kv]      */
-    float *scores    = v_buf   + kv;                     /* [ctx]     */
-    float *attn_out  = scores  + ctx;                    /* [d]       */
-    float *ffn_gate  = attn_out + d;                     /* [d_ffn]   */
-    float *ffn_up    = ffn_gate + d_ffn;                 /* [d_ffn]   */
-    float *logits    = ffn_up  + d_ffn;                  /* [vocab_size] */
+    float *xnorm     = x        + n * d;                 /* [d]       */
+    float *q_buf     = xnorm    + n * d;                 /* [heads*d_head] */
+    float *k_buf     = q_buf    + n * hp->n_heads * hp->d_head; /* [kv]  */
+    float *v_buf     = k_buf    + n * kv;                /* [kv]      */
+    float *scores    = v_buf    + n * kv;                /* [ctx]     */
+    float *attn_out  = scores   + ctx;                   /* [d]       */
+    float *ffn_gate  = attn_out + n * d;                 /* [d_ffn]   */
+    float *ffn_up    = ffn_gate + n * d_ffn;             /* [d_ffn]   */
+    float *logits    = ffn_up   + n * d_ffn;             /* [vocab_size] */
 
     /* ── 1. Token embedding lookup ──────────────────────────────────── */
     cmol_tensor_t *embd = cmol__find_tensor(tensors, n_tens, "token_embd.weight");
@@ -4796,10 +4921,11 @@ static float *model_run(const cmol_model_t  *model,
 
     {
         size_t row = cmol__row_bytes(d, embd->dtype);
-        cmol_dequant_row((const uint8_t *)embd->data + (size_t)token * row,
-                         x, d, embd->dtype);
+        for (t = 0; t < n; t++)
+            cmol_dequant_row((const uint8_t *)embd->data + (size_t)tokens[t] * row,
+                             x + t * d, d, embd->dtype);
         if (hp->embd_scale != 0.0f)
-            for (i = 0; i < d; i++) x[i] *= hp->embd_scale;
+            for (i = 0; i < n * d; i++) x[i] *= hp->embd_scale;
     }
 
     /* ── 2. Transformer layers ──────────────────────────────────────── */
@@ -4811,14 +4937,16 @@ static float *model_run(const cmol_model_t  *model,
             cmol__find_blk(tensors, n_tens, layer, "attn_norm.weight");
         if (!attn_norm) return NULL;
 
-        cmol_rms_norm(x, (float *)attn_norm->data, xnorm, d, hp->rms_norm_eps);
+        for (t = 0; t < n; t++)
+            cmol_rms_norm(x + t * d, (float *)attn_norm->data, xnorm + t * d,
+                          d, hp->rms_norm_eps);
 
-        cmol_attn_forward(hp, kn, layer, pos,
+        cmol_attn_forward(hp, kn, layer, pos, n,
                           xnorm, q_buf, k_buf, v_buf, scores, attn_out,
                           kvcache, tensors, n_tens);
 
         /* Residual */
-        for (i = 0; i < d; i++) x[i] += residual * attn_out[i];
+        for (i = 0; i < n * d; i++) x[i] += residual * attn_out[i];
 
         /* ---- 2b. FFN sub-layer (SwiGLU) ----------------------------- */
         cmol_tensor_t *ffn_norm =
@@ -4831,21 +4959,23 @@ static float *model_run(const cmol_model_t  *model,
             cmol__find_blk(tensors, n_tens, layer, "ffn_down.weight");
         if (!ffn_norm || !ffn_gate_w || !ffn_up_w || !ffn_down_w) return NULL;
 
-        cmol_rms_norm(x, (float *)ffn_norm->data, xnorm, d, hp->rms_norm_eps);
+        for (t = 0; t < n; t++)
+            cmol_rms_norm(x + t * d, (float *)ffn_norm->data, xnorm + t * d,
+                          d, hp->rms_norm_eps);
 
-        kn->matmul(ffn_gate, ffn_gate_w->data, xnorm,
-                   d_ffn, d, 1, ffn_gate_w->dtype);
-        kn->matmul(ffn_up,   ffn_up_w->data,   xnorm,
-                   d_ffn, d, 1, ffn_up_w->dtype);
+        cmol_matmul_tokens(kn, ffn_gate, ffn_gate_w->data, xnorm,
+                           d_ffn, d, n, ffn_gate_w->dtype);
+        cmol_matmul_tokens(kn, ffn_up,   ffn_up_w->data,   xnorm,
+                           d_ffn, d, n, ffn_up_w->dtype);
 
-        cmol_swiglu(ffn_gate, ffn_up, ffn_gate, d_ffn); /* result in ffn_gate */
+        cmol_swiglu(ffn_gate, ffn_up, ffn_gate, n * d_ffn); /* result in ffn_gate */
 
         /* ffn_down: [d_model × d_ffn] · ffn_gate → attn_out (reused buf) */
-        kn->matmul(attn_out, ffn_down_w->data, ffn_gate,
-                   d, d_ffn, 1, ffn_down_w->dtype);
+        cmol_matmul_tokens(kn, attn_out, ffn_down_w->data, ffn_gate,
+                           d, d_ffn, n, ffn_down_w->dtype);
 
         /* Residual */
-        for (i = 0; i < d; i++) x[i] += residual * attn_out[i];
+        for (i = 0; i < n * d; i++) x[i] += residual * attn_out[i];
     }
 
     if (!want_logits) return logits;
@@ -4854,7 +4984,8 @@ static float *model_run(const cmol_model_t  *model,
     cmol_tensor_t *output_norm =
         cmol__find_tensor(tensors, n_tens, "output_norm.weight");
     if (!output_norm) return NULL;
-    cmol_rms_norm(x, (float *)output_norm->data, xnorm, d, hp->rms_norm_eps);
+    cmol_rms_norm(x + (n - 1) * d, (float *)output_norm->data, xnorm, d,
+                  hp->rms_norm_eps);
 
     cmol_tensor_t *lm_head = cmol__find_tensor(tensors, n_tens, "output.weight");
     if (!lm_head && hp->tie_embeddings) lm_head = embd; /* tied embeddings */
@@ -4872,14 +5003,15 @@ float *cmol_model_forward(const cmol_model_t  *model,
                            struct cmol_session *session,
                            int32_t              token,
                            int                  pos) {
-    return model_run(model, session, token, pos, 1);
+    return model_run(model, session, &token, 1, pos, 1);
 }
 
 cmol_err_t cmol_model_prefill(const cmol_model_t  *model,
                               struct cmol_session *session,
-                              int32_t              token,
+                              const int32_t       *tokens,
+                              int                  n,
                               int                  pos) {
-    return model_run(model, session, token, pos, 0) ? CMOL_OK : CMOL_ERR_INVALID;
+    return model_run(model, session, tokens, n, pos, 0) ? CMOL_OK : CMOL_ERR_INVALID;
 }
 
 /* ===== src/attn.c ===== */
@@ -4953,6 +5085,7 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
                         const cmol_kernels_t *kn,
                         int                   layer,
                         int                   pos,
+                        int                   n,
                         const float          *xnorm,
                         float                *q,
                         float                *k_buf,
@@ -4969,6 +5102,7 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     int d_model    = hp->d_model;
     int kv_dim     = n_kv_heads * d_head;
     int q_dim      = n_heads * d_head;   /* may differ from d_model */
+    int t, h;
 
     /* ── 1. Project Q, K, V ─────────────────────────────────────────── */
     cmol_tensor_t *wq = cmol__find_blk(tensors, n_tensors, layer, "attn_q.weight");
@@ -4976,13 +5110,13 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     cmol_tensor_t *wv = cmol__find_blk(tensors, n_tensors, layer, "attn_v.weight");
     cmol_tensor_t *wo = cmol__find_blk(tensors, n_tensors, layer, "attn_output.weight");
     if (!wq || !wk || !wv || !wo) {
-        memset(out, 0, (size_t)d_model * sizeof(float));
+        memset(out, 0, (size_t)n * d_model * sizeof(float));
         return;
     }
 
-    kn->matmul(q,     wq->data, xnorm, q_dim,   d_model, 1, wq->dtype);
-    kn->matmul(k_buf, wk->data, xnorm, kv_dim,  d_model, 1, wk->dtype);
-    kn->matmul(v_buf, wv->data, xnorm, kv_dim,  d_model, 1, wv->dtype);
+    cmol_matmul_tokens(kn, q,     wq->data, xnorm, q_dim,  d_model, n, wq->dtype);
+    cmol_matmul_tokens(kn, k_buf, wk->data, xnorm, kv_dim, d_model, n, wk->dtype);
+    cmol_matmul_tokens(kn, v_buf, wv->data, xnorm, kv_dim, d_model, n, wv->dtype);
 
     /* ── 2. Optional QK normalization (SmolLM3 / Falcon3 style) ─────── */
     {
@@ -4990,16 +5124,15 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
             cmol__find_blk(tensors, n_tensors, layer, "attn_q_norm.weight");
         cmol_tensor_t *k_norm =
             cmol__find_blk(tensors, n_tensors, layer, "attn_k_norm.weight");
-        int h;
         if (q_norm) {
             float *w = (float *)q_norm->data; /* shape [d_head], shared over heads */
-            for (h = 0; h < n_heads; h++)
+            for (h = 0; h < n * n_heads; h++)
                 cmol_rms_norm(q + h * d_head, w,
                               q + h * d_head, d_head, hp->rms_norm_eps);
         }
         if (k_norm) {
             float *w = (float *)k_norm->data;
-            for (h = 0; h < n_kv_heads; h++)
+            for (h = 0; h < n * n_kv_heads; h++)
                 cmol_rms_norm(k_buf + h * d_head, w,
                               k_buf + h * d_head, d_head, hp->rms_norm_eps);
         }
@@ -5009,48 +5142,44 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     {
         int nope = hp->no_rope_layer_interval > 0
                    && (layer + 1) % hp->no_rope_layer_interval == 0;
-        if (!nope)
+        for (t = 0; t < n && !nope; t++)
             (hp->rope_split ? cmol_rope_apply_split : cmol_rope_apply)(
-                q, k_buf, pos, n_heads, n_kv_heads, d_head,
-                hp->rope_freq_base);
+                q + t * q_dim, k_buf + t * kv_dim, pos + t,
+                n_heads, n_kv_heads, d_head, hp->rope_freq_base);
     }
 
-    /* ── 4. Write K, V into cache at position `pos` ──────────────────── */
+    /* ── 4. Write K, V into cache from position `pos` ────────────────── */
     {
-        int stride = n_kv_heads * d_head; /* floats per position per layer */
-        float *kc = kvcache->k +
-                    ((size_t)layer * kvcache->max_tokens + pos) * stride;
-        float *vc = kvcache->v +
-                    ((size_t)layer * kvcache->max_tokens + pos) * stride;
-        memcpy(kc, k_buf, (size_t)kv_dim * sizeof(float));
-        memcpy(vc, v_buf, (size_t)kv_dim * sizeof(float));
+        size_t at = ((size_t)layer * kvcache->max_tokens + pos) * kv_dim;
+        memcpy(kvcache->k + at, k_buf, (size_t)n * kv_dim * sizeof(float));
+        memcpy(kvcache->v + at, v_buf, (size_t)n * kv_dim * sizeof(float));
     }
 
     /* ── 5. GQA scaled dot-product attention ────────────────────────── */
     float scale  = hp->attn_scale != 0.0f ? hp->attn_scale
                                           : 1.0f / sqrtf((float)d_head);
-    int   seqlen = pos + 1;   /* positions 0 .. pos inclusive */
-    int   stride = n_kv_heads * d_head;
-    int   h;
 
     /* Each head's query is finished with once its scores are computed, so the
      * head's output overwrites it: q ends up as the concatenated output. */
-    for (h = 0; h < n_heads; h++) {
-        int    h_kv  = h * n_kv_heads / n_heads;   /* GQA head mapping */
-        float *qh    = q + h * d_head;
-        size_t base  = (size_t)layer * kvcache->max_tokens * stride
-                     + h_kv * d_head;
+    for (t = 0; t < n; t++) {
+        int seqlen = pos + t + 1;   /* up to this token, not the later ones */
+        for (h = 0; h < n_heads; h++) {
+            int    h_kv  = h * n_kv_heads / n_heads;   /* GQA head mapping */
+            float *qh    = q + t * q_dim + h * d_head;
+            size_t base  = (size_t)layer * kvcache->max_tokens * kv_dim
+                         + h_kv * d_head;
 
-        cmol_attn_scores(scores, qh, kvcache->k + base, stride,
-                         seqlen, d_head, scale);
-        cmol_softmax(scores, seqlen);
-        memset(qh, 0, (size_t)d_head * sizeof(float));
-        cmol_attn_weighted_sum(qh, scores, kvcache->v + base, stride,
-                               seqlen, d_head);
+            cmol_attn_scores(scores, qh, kvcache->k + base, kv_dim,
+                             seqlen, d_head, scale);
+            cmol_softmax(scores, seqlen);
+            memset(qh, 0, (size_t)d_head * sizeof(float));
+            cmol_attn_weighted_sum(qh, scores, kvcache->v + base, kv_dim,
+                                   seqlen, d_head);
+        }
     }
 
     /* ── 6. Output projection: wo @ q → out ──────────────────────────── */
-    kn->matmul(out, wo->data, q, d_model, q_dim, 1, wo->dtype);
+    cmol_matmul_tokens(kn, out, wo->data, q, d_model, q_dim, n, wo->dtype);
 }
 
 /* ===== src/sampler.c ===== */
@@ -6120,7 +6249,7 @@ static size_t cmol__arena_size(const cmol_hparams_t *hp,
     size_t kv_per_session = 2u
         * (size_t)nl * (size_t)ctx * (size_t)kv * sizeof(float);
 
-    size_t scratch_per_session = cmol_scratch_floats(hp, ctx) * sizeof(float);
+    size_t scratch_per_session = cmol_scratch_floats(hp, ctx, cfg->prefill_chunk) * sizeof(float);
 
     /* Per-session token buffer for encode during generate */
     size_t tokbuf_per_session = (size_t)ctx * sizeof(int32_t);
@@ -6164,7 +6293,8 @@ static cmol_err_t plan_load(const cmol_mmap_t *file, const cmol_config_t *cfg,
         c->max_ctx = hp.model_max_ctx;
     if (c->max_sessions <= 0)                c->max_sessions  = 4;
     if (c->max_sessions > CMOL_MAX_SESSIONS) c->max_sessions  = CMOL_MAX_SESSIONS;
-    if (c->prefill_chunk <= 0)               c->prefill_chunk = 512;
+    /* Only four at once is faster, and only with a kernel for it. */
+    c->prefill_chunk = c->prefill_chunk != 1 && cmol_kernels_select().matmul4 ? 4 : 1;
 
     *work_size = model_hdr_size() + cmol__arena_size(&hp, c, n_tensors);
     return CMOL_OK;
@@ -6175,7 +6305,7 @@ static cmol_err_t init_sessions(cmol_model_t *m) {
     int                   ctx = m->cfg.max_ctx;
     size_t kv_floats = (size_t)hp->n_layers * (size_t)ctx
                      * (size_t)(hp->n_kv_heads * hp->d_head);
-    size_t scratch_floats = cmol_scratch_floats(hp, ctx);
+    size_t scratch_floats = cmol_scratch_floats(hp, ctx, m->cfg.prefill_chunk);
     int    i;
 
     m->session_slots = (struct cmol_session *)cmol_arena_alloc_n(
@@ -6608,10 +6738,14 @@ int cmol_step(cmol_session_t *s, int32_t *token) {
         int last = g->i_prompt == g->n_prompt - 1;
         next = s->token_buf[g->i_prompt];
         if (!last || g->n_left == 0) {
-            cmol_err_t rc = cmol_model_prefill(m, s, next, pos);
+            int        n  = g->n_prompt - g->i_prompt - (g->n_left != 0);
+            cmol_err_t rc;
+            n  = n >= m->cfg.prefill_chunk ? m->cfg.prefill_chunk : 1;
+            rc = cmol_model_prefill(m, s, s->token_buf + g->i_prompt, n, pos);
             if (rc != CMOL_OK) { g->active = 0; return rc; }
-            g->i_prompt++;
-            s->kvcache.n_tokens = pos + 1;
+            last = g->i_prompt + n == g->n_prompt;
+            g->i_prompt += n;
+            s->kvcache.n_tokens = pos + n;
             if (!last) return CMOL_STEP_PROMPT;
             g->active = 0;
             return CMOL_STEP_DONE;

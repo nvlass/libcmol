@@ -211,8 +211,14 @@ typedef void (*cmol_matmul_fn_t)(
         int           n,       /* columns of B / output                  */
         cmol_dtype_t  dtype);
 
+/* Four tokens at once, quantised weights only: b holds 4 vectors of k values
+ * one after the other, out 4 of m. */
+typedef void (*cmol_matmul4_fn_t)(float *out, const void *a, const float *b,
+                                  int m, int k, cmol_dtype_t dtype);
+
 typedef struct {
-    cmol_matmul_fn_t matmul;
+    cmol_matmul_fn_t  matmul;
+    cmol_matmul4_fn_t matmul4; /* NULL: this CPU's kernel has none */
     const char      *name;    /* avx512|avx2|neon-dotprod|neon|scalar     */
 } cmol_kernels_t;
 
