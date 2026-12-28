@@ -88,7 +88,8 @@ static size_t cmol__arena_size(const cmol_hparams_t *hp,
     size_t kv_per_session = 2u
         * (size_t)nl * (size_t)ctx * (size_t)kv * sizeof(float);
 
-    size_t scratch_per_session = cmol_scratch_floats(hp, ctx, cfg->prefill_chunk) * sizeof(float);
+    size_t scratch_per_session = cmol_scratch_floats(hp, ctx, cfg->prefill_chunk,
+                                                     cmol_max_cores(cfg)) * sizeof(float);
 
     /* Per-session token buffer for encode during generate */
     size_t tokbuf_per_session = (size_t)ctx * sizeof(int32_t);
@@ -118,6 +119,10 @@ static size_t model_hdr_size(void) {
     return (sizeof(struct cmol_model) + WORK_ALIGN - 1u) & ~(size_t)(WORK_ALIGN - 1u);
 }
 
+static int clamp_cores(const cmol_config_t *c, int n) {
+    return !c->parallel || n < 1 ? 1 : n > CMOL_MAX_CORES ? CMOL_MAX_CORES : n;
+}
+
 /* Read the header, fill in config defaults and compute the block size. */
 static cmol_err_t plan_load(const cmol_mmap_t *file, const cmol_config_t *cfg,
                             cmol_config_t *c, size_t *work_size) {
@@ -134,6 +139,9 @@ static cmol_err_t plan_load(const cmol_mmap_t *file, const cmol_config_t *cfg,
     if (c->max_sessions > CMOL_MAX_SESSIONS) c->max_sessions  = CMOL_MAX_SESSIONS;
     /* Only four at once is faster, and only with a kernel for it. */
     c->prefill_chunk = c->prefill_chunk != 1 && cmol_kernels_select().matmul4 ? 4 : 1;
+    if (c->reply_cores  <= 0) c->reply_cores = c->prompt_cores;
+    c->prompt_cores = clamp_cores(c, c->prompt_cores);
+    c->reply_cores  = clamp_cores(c, c->reply_cores);
 
     *work_size = model_hdr_size() + cmol__arena_size(&hp, c, n_tensors);
     return CMOL_OK;
@@ -144,7 +152,8 @@ static cmol_err_t init_sessions(cmol_model_t *m) {
     int                   ctx = m->cfg.max_ctx;
     size_t kv_floats = (size_t)hp->n_layers * (size_t)ctx
                      * (size_t)(hp->n_kv_heads * hp->d_head);
-    size_t scratch_floats = cmol_scratch_floats(hp, ctx, m->cfg.prefill_chunk);
+    size_t scratch_floats = cmol_scratch_floats(hp, ctx, m->cfg.prefill_chunk,
+                                                cmol_max_cores(&m->cfg));
     int    i;
 
     m->session_slots = (struct cmol_session *)cmol_arena_alloc_n(
@@ -194,12 +203,12 @@ static cmol_err_t init_model(cmol_model_t *m, uint8_t *work, size_t work_size,
 
     CMOL_LOGI(m,
         "cmol_load: arch=%s layers=%d heads=%d/%d d=%d ffn=%d "
-        "vocab=%d ctx=%d sessions=%d kernel=%s",
+        "vocab=%d ctx=%d sessions=%d kernel=%s cores=%d/%d",
         m->hparams.arch, m->hparams.n_layers,
         m->hparams.n_heads, m->hparams.n_kv_heads,
         m->hparams.d_model, m->hparams.d_ffn,
         m->hparams.vocab_size, c->max_ctx, c->max_sessions,
-        m->kernels.name);
+        m->kernels.name, c->prompt_cores, c->reply_cores);
     return CMOL_OK;
 }
 

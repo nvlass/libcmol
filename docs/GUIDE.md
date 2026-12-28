@@ -486,7 +486,9 @@ lib = C.CDLL("build/libcmol.dylib" if sys.platform == "darwin" else "build/libcm
 
 class Config(C.Structure):
     _fields_ = [("max_ctx", C.c_int), ("max_sessions", C.c_int), ("prefill_chunk", C.c_int),
-                ("log_fn", C.c_void_p), ("log_ud", C.c_void_p)]
+                ("log_fn", C.c_void_p), ("log_ud", C.c_void_p),
+                ("parallel", C.c_void_p), ("parallel_ud", C.c_void_p),
+                ("prompt_cores", C.c_int), ("reply_cores", C.c_int)]
 
 class Params(C.Structure):
     _fields_ = [("temperature", C.c_float), ("top_p", C.c_float), ("top_k", C.c_int),
@@ -567,7 +569,7 @@ From another makefile, include `cmol.mk`, compile `$(CMOL_SRCS)` with `$(CMOL_CF
 |---------|---------------|------------|
 | `CMOL_CHAT=0` | `CMOL_NO_CHAT` | `cmol_chat.h` |
 | `CMOL_FILES=0` | `CMOL_NO_FILES` | loading and saving by path |
-| `CMOL_THREADS=0` | `CMOL_NO_THREADS` | the session lock |
+| `CMOL_THREADS=0` | `CMOL_NO_THREADS` | the session lock and `cmol_threads.h` |
 | `CMOL_CLOCK=0` | `CMOL_NO_CLOCK` | random seeds; set `params.seed` yourself |
 | `CMOL_PLATFORM=none` | the last three | everything that needs an operating system |
 
@@ -585,6 +587,42 @@ Such a step takes two to three times as long as one that reads a single token. I
 | Pi Zero | 10 KB | 5 KB |
 
 With a grammar, about 13 KB on every CPU, if that is more.
+
+### Several cores
+
+libcmol uses one core unless you give it a way to use more. On Linux and macOS, `cmol_threads.h` has one:
+
+```c
+#include "cmol_threads.h"
+
+cmol_threads_t *pool = cmol_threads_create(4);
+cmol_config_t   cfg  = CMOL_DEFAULT_CONFIG;
+cfg.parallel     = cmol_threads_run;
+cfg.parallel_ud  = pool;
+cfg.prompt_cores = 4;
+cfg.reply_cores  = 2;    /* 0 = same as prompt_cores */
+/* cmol_load(), use, cmol_free(), then: */
+cmol_threads_free(pool);
+```
+
+In Python: `Model(path, cores=4, reply_cores=2)`.
+
+The results are bit for bit the same with any number of cores. Tokens per second on an Apple M1 (4 fast and 4 slow cores), reading 400 tokens and then replying:
+
+| Cores | Qwen3-0.6B reading | replying | Qwen3-1.7B reading | replying |
+|-------|--------------------|----------|--------------------|----------|
+| 1 | 107 | 42 | 38 | 18 |
+| 2 | 176 | 72 | 61 | 29 |
+| 4 | 252 | 88 | 87 | 39 |
+| 6 | 191 | 65 | 80 | 32 |
+
+- **More isn't always faster.** Don't use more than the number of fast cores that are free. Replies read nearly the whole model from memory for every token, so on a small board they may be fastest with fewer cores than reading.
+- **Measure it:** `build/examples/bench model.gguf -c 4 -C 2` uses 4 cores for reading and 2 for replies.
+- The threads wait busily during a token and sleep between replies, so expect the cores to be fully used while the model works.
+- Each extra core takes `4 * max_ctx` bytes per session, plus the stack of its thread.
+- One pool can serve several models and sessions. If two sessions generate at the same moment, one gets the extra threads and the other works on its own core.
+
+If your program already has a thread pool or its own scheduler, write the function yourself. It calls `task(arg, i, n)` once for each `i` from 0 to `n-1` and returns when all are done. It is called hundreds of times per token, so handing over work has to take microseconds, not milliseconds.
 
 `cmol_load_buffer` loads a model from memory. See [examples/baremetal](../examples/baremetal).
 

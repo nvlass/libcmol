@@ -12,6 +12,7 @@ Minimal, embeddable C inference library for small language models: SmolLM2 (135M
 - GGUF model format — compatible with the broader llama.cpp ecosystem
 - Runs on x86-64 (AVX2/AVX-512), ARM (NEON), and ARMv6 (Raspberry Pi Zero W — scalar)
 - Thread-safe: shared weights, per-session KV cache, mutex session pool
+- One core by default, several if you want: with the thread pool in `cmol_threads.h`, or your own
 
 ## Quick start (REPL in ~10 lines)
 

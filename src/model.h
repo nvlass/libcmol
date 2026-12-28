@@ -35,7 +35,7 @@ cmol_err_t cmol_model_prefill(const cmol_model_t  *model,
                               int                  pos);
 
 /* Floats needed in session->scratch (layout: see model.c). */
-size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx, int batch);
+size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx, int batch, int cores);
 
 /* ---- Primitive ops exposed for unit testing --------------------------- */
 

@@ -218,14 +218,33 @@ typedef void (*cmol_matmul_fn_t)(
         cmol_dtype_t  dtype);
 
 /* Four tokens at once, quantised weights only: b holds 4 vectors of k values
- * one after the other, out 4 of m. */
-typedef void (*cmol_matmul4_fn_t)(float *out, const void *a, const float *b,
-                                  int m, int k, cmol_dtype_t dtype);
+ * one after the other.  The m results of token t start at out + t * stride. */
+typedef void (*cmol_matmul4_fn_t)(float *out, int stride, const void *a,
+                                  const float *b, int m, int k, cmol_dtype_t dtype);
+
+/* How to split the current pass over several cores. */
+typedef struct {
+    cmol_parallel_fn_t fn;
+    void              *ud;
+    int                n;    /* < 2: one core, fn is not used */
+} cmol_cores_t;
+
+static inline void cmol_run_split(const cmol_cores_t *c, cmol_task_fn_t task, void *arg) {
+    if (c->n > 1) c->fn(c->ud, task, arg, c->n);
+    else          task(arg, 0, 1);
+}
+
+/* Where share i of n starts; share i ends where i + 1 starts.  Multiples of
+ * `unit`, except the end. */
+static inline int cmol_share(int total, int i, int n, int unit) {
+    return i >= n ? total : (int)((long long)total * i / n) / unit * unit;
+}
 
 typedef struct {
     cmol_matmul_fn_t  matmul;
     cmol_matmul4_fn_t matmul4; /* NULL: this CPU's kernel has none */
     const char      *name;    /* avx512|avx2|neon-dotprod|neon|scalar     */
+    cmol_cores_t      cores;   /* set for each pass, see model_run()       */
 } cmol_kernels_t;
 
 /* =========================================================================
@@ -234,6 +253,7 @@ typedef struct {
 
 /* Maximum concurrent sessions; pool bitmask fits in uint32_t. */
 #define CMOL_MAX_SESSIONS 32
+#define CMOL_MAX_CORES    64
 
 struct cmol_model {
     cmol_hparams_t    hparams;
@@ -254,6 +274,11 @@ struct cmol_model {
     cmol_mutex_t         pool_lock;
     uint32_t             pool_free;  /* bitmask: bit i set = slot i free  */
 };
+
+static inline int cmol_max_cores(const cmol_config_t *c) {
+    int n = c->prompt_cores > c->reply_cores ? c->prompt_cores : c->reply_cores;
+    return n > 1 ? n : 1;
+}
 
 /* =========================================================================
  * Session handle  (opaque struct cmol_session in public API)

@@ -615,14 +615,15 @@ INT_ROW void int_row_q6_k(const q6_k_block_t *w, const int_act_t *act, int nb,
     }
 }
 
-INT_ROW void int_matmul(float *out, const void *a, const float *b, int m, int k,
-                        cmol_dtype_t dtype, const int_act_t *act, int chunk,
-                        const int N) {
+INT_ROW void int_matmul(float *out, int stride, const void *a, const float *b,
+                        int m, int k, cmol_dtype_t dtype, const int_act_t *act,
+                        int chunk, const int N) {
     size_t bsz;
     int    bs        = block_params(dtype, &bsz), used = k - k % bs, k0, mi, t;
     size_t row_bytes = (size_t)(k / bs) * bsz;
 
-    for (mi = 0; mi < m * N; mi++) out[mi] = 0.0f;
+    EACH_TOKEN(t, N)
+        for (mi = 0; mi < m; mi++) out[(size_t)t * stride + mi] = 0.0f;
 
     for (k0 = 0; k0 < used; k0 += chunk) {
         int            len = used - k0 < chunk ? used - k0 : chunk;
@@ -640,7 +641,7 @@ INT_ROW void int_matmul(float *out, const void *a, const float *b, int m, int k,
             case CMOL_DTYPE_Q6_K: int_row_q6_k((const q6_k_block_t *)w, act, nb, acc, N); break;
             default: break;
             }
-            EACH_TOKEN(t, N) out[(size_t)t * m + mi] += acc[t];
+            EACH_TOKEN(t, N) out[(size_t)t * stride + mi] += acc[t];
         }
     }
 }
@@ -652,16 +653,16 @@ void cmol_matmul_int(float *out, const void *a, const float *b,
     int_act_t act;
     act.d = d; act.sums = sums; act.q = q;
     if (n != 1 || !is_quantised(dtype)) cmol_matmul_scalar(out, a, b, m, k, n, dtype);
-    else int_matmul(out, a, b, m, k, dtype, &act, INT_CHUNK, 1);
+    else int_matmul(out, m, a, b, m, k, dtype, &act, INT_CHUNK, 1);
 }
 
-void cmol_matmul4_int(float *out, const void *a, const float *b,
+void cmol_matmul4_int(float *out, int stride, const void *a, const float *b,
                        int m, int k, cmol_dtype_t dtype) {
     float     d[4 * INT_CHUNK4 / 32];
     int16_t   sums[4 * INT_CHUNK4 / 16], q[4 * INT_CHUNK4];
     int_act_t act;
     act.d = d; act.sums = sums; act.q = q;
-    int_matmul(out, a, b, m, k, dtype, &act, INT_CHUNK4, 4);
+    int_matmul(out, stride, a, b, m, k, dtype, &act, INT_CHUNK4, 4);
 }
 
 /* =========================================================================
@@ -1213,7 +1214,7 @@ TARGET static void neon_row_q6_k_##SUFFIX(const q6_k_block_t *w,               \
     }                                                                          \
 }                                                                              \
                                                                                \
-TARGET static void neon_matmul_int_##SUFFIX(float *out, const void *a,         \
+TARGET static void neon_matmul_int_##SUFFIX(float *out, int stride, const void *a,\
                                             const float *b, int m, int k,      \
                                             cmol_dtype_t dtype) {              \
     size_t     bsz;                                                            \
@@ -1228,7 +1229,8 @@ TARGET static void neon_matmul_int_##SUFFIX(float *out, const void *a,         \
     EACH_TOKEN(t, N) {                                                         \
         act[t].d = d[t]; act[t].sums = sums[t]; act[t].q = q[t];               \
     }                                                                          \
-    for (mi = 0; mi < m * N; mi++) out[mi] = 0.0f;                             \
+    EACH_TOKEN(t, N)                                                           \
+        for (mi = 0; mi < m; mi++) out[(size_t)t * stride + mi] = 0.0f;        \
                                                                                \
     for (k0 = 0; k0 < used; k0 += CHUNK) {                                     \
         int            len = used - k0 < CHUNK ? used - k0 : CHUNK;            \
@@ -1249,7 +1251,7 @@ TARGET static void neon_matmul_int_##SUFFIX(float *out, const void *a,         \
             default:                                                           \
                 neon_row_q6_k_##SUFFIX((const q6_k_block_t *)w, act, nb, sum); break;\
             }                                                                  \
-            EACH_TOKEN(t, N) out[(size_t)t * m + mi] += sum[t];                \
+            EACH_TOKEN(t, N) out[(size_t)t * stride + mi] += sum[t];           \
         }                                                                      \
     }                                                                          \
 }
@@ -1259,13 +1261,13 @@ NEON_DEFINE_INT_KERNEL(mull4, , neon_dot_mull, 4, NEON_CHUNK4)
 
 void cmol_matmul_neon(float *out, const void *a, const float *b,
                        int m, int k, int n, cmol_dtype_t dtype) {
-    if (n == 1 && is_quantised(dtype)) neon_matmul_int_mull(out, a, b, m, k, dtype);
+    if (n == 1 && is_quantised(dtype)) neon_matmul_int_mull(out, m, a, b, m, k, dtype);
     else                        matmul_neon_f32(out, a, b, m, k, n, dtype);
 }
 
-void cmol_matmul4_neon(float *out, const void *a, const float *b,
+void cmol_matmul4_neon(float *out, int stride, const void *a, const float *b,
                         int m, int k, cmol_dtype_t dtype) {
-    neon_matmul_int_mull4(out, a, b, m, k, dtype);
+    neon_matmul_int_mull4(out, stride, a, b, m, k, dtype);
 }
 
 #if defined(__aarch64__)
@@ -1285,27 +1287,56 @@ NEON_DEFINE_INT_KERNEL(sdot4, NEON_TARGET_DOTPROD, vdotq_s32, 4, NEON_CHUNK4)
 
 void cmol_matmul_neon_dotprod(float *out, const void *a, const float *b,
                                int m, int k, int n, cmol_dtype_t dtype) {
-    if (n == 1 && is_quantised(dtype)) neon_matmul_int_sdot(out, a, b, m, k, dtype);
+    if (n == 1 && is_quantised(dtype)) neon_matmul_int_sdot(out, m, a, b, m, k, dtype);
     else                        matmul_neon_f32(out, a, b, m, k, n, dtype);
 }
 
-void cmol_matmul4_neon_dotprod(float *out, const void *a, const float *b,
+void cmol_matmul4_neon_dotprod(float *out, int stride, const void *a, const float *b,
                                 int m, int k, cmol_dtype_t dtype) {
-    neon_matmul_int_sdot4(out, a, b, m, k, dtype);
+    neon_matmul_int_sdot4(out, stride, a, b, m, k, dtype);
 }
 
 #endif /* __aarch64__ */
 
 #endif /* ARM_NEON */
 
-void cmol_matmul_tokens(const cmol_kernels_t *kn, float *out, const void *a,
-                        const float *b, int m, int k, int n, cmol_dtype_t dtype) {
-    int t = 0;
+void cmol_matmul_rows(const cmol_kernels_t *kn, float *out, const void *a,
+                      const float *b, int m, int k, int n, cmol_dtype_t dtype,
+                      int from, int to) {
+    size_t         bsz;
+    int            bs = block_params(dtype, &bsz), rows = to - from, t = 0;
+    const uint8_t *w  = (const uint8_t *)a + (size_t)from * (size_t)(k / bs) * bsz;
+    if (rows <= 0) return;
+    out += from;
     if (kn->matmul4 && is_quantised(dtype))
         for (; t + 4 <= n; t += 4)
-            kn->matmul4(out + (size_t)t * m, a, b + (size_t)t * k, m, k, dtype);
+            kn->matmul4(out + (size_t)t * m, m, w, b + (size_t)t * k, rows, k, dtype);
     for (; t < n; t++)
-        kn->matmul(out + (size_t)t * m, a, b + (size_t)t * k, m, k, 1, dtype);
+        kn->matmul(out + (size_t)t * m, w, b + (size_t)t * k, rows, k, 1, dtype);
+}
+
+typedef struct {
+    const cmol_kernels_t *kn;
+    float                *out;
+    const void           *a;
+    const float          *b;
+    int                   m, k, n;
+    cmol_dtype_t          dtype;
+} matmul_args_t;
+
+static void matmul_share(void *arg, int i, int n) {
+    const matmul_args_t *c = (const matmul_args_t *)arg;
+    cmol_matmul_rows(c->kn, c->out, c->a, c->b, c->m, c->k, c->n, c->dtype,
+                     cmol_share(c->m, i, n, CMOL_ROW_UNIT),
+                     cmol_share(c->m, i + 1, n, CMOL_ROW_UNIT));
+}
+
+void cmol_matmul_tokens(const cmol_kernels_t *kn, float *out, const void *a,
+                        const float *b, int m, int k, int n, cmol_dtype_t dtype) {
+    matmul_args_t c;
+    c.kn = kn; c.out = out; c.a = a; c.b = b;
+    c.m = m; c.k = k; c.n = n; c.dtype = dtype;
+    cmol_run_split(&kn->cores, matmul_share, &c);
 }
 
 /* =========================================================================
@@ -1318,7 +1349,7 @@ void cmol_matmul_tokens(const cmol_kernels_t *kn, float *out, const void *a,
 cmol_kernels_t cmol_kernels_select(void) {
     cmol_kernels_t kn;
     cmol_cpu_t     cpu = cmol_detect_cpu();
-    kn.matmul4 = NULL;
+    memset(&kn, 0, sizeof kn);
 
 #if defined(__x86_64__) || defined(_M_X64)
     if (cpu.avx512f) {

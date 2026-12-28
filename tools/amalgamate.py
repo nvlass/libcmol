@@ -30,11 +30,12 @@ SOURCES = [
     "src/grammar.c",
     "src/api.c",
     "src/save.c",
+    "src/threads.c",
     "src/chat.c",
 ]
 
 # Left out when the given macro is defined.
-OPTIONAL = {"src/chat.c": "CMOL_NO_CHAT"}
+OPTIONAL = {"src/chat.c": "CMOL_NO_CHAT", "src/threads.c": "CMOL_NO_THREADS"}
 
 # Internal headers folded into the implementation block.
 INTERNAL_HEADERS = [
@@ -109,6 +110,9 @@ def main() -> None:
     out.write("#ifndef CMOL_NO_CHAT\n\n")
     out.write(strip_file(ROOT / "include" / "cmol_chat.h"))
     out.write("\n\n#endif /* CMOL_NO_CHAT */\n\n")
+    out.write("#ifndef CMOL_NO_THREADS\n\n")
+    out.write(strip_file(ROOT / "include" / "cmol_threads.h"))
+    out.write("\n\n#endif /* CMOL_NO_THREADS */\n\n")
 
     # ── Implementation block ─────────────────────────────────────────────
     out.write("#ifdef CMOL_IMPLEMENTATION\n\n")

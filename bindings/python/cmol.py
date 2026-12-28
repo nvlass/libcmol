@@ -24,7 +24,9 @@ class CmolError(RuntimeError):
 
 class _Config(C.Structure):
     _fields_ = [("max_ctx", C.c_int), ("max_sessions", C.c_int), ("prefill_chunk", C.c_int),
-                ("log_fn", C.c_void_p), ("log_ud", C.c_void_p)]
+                ("log_fn", C.c_void_p), ("log_ud", C.c_void_p),
+                ("parallel", C.c_void_p), ("parallel_ud", C.c_void_p),
+                ("prompt_cores", C.c_int), ("reply_cores", C.c_int)]
 
 
 class _Params(C.Structure):
@@ -46,6 +48,8 @@ def _load_library():
         ("cmol_strerror", s, [i]),
         ("cmol_load", ptr, [s, C.POINTER(_Config), C.POINTER(i)]),
         ("cmol_free", None, [ptr]),
+        ("cmol_threads_create", ptr, [i]),
+        ("cmol_threads_free", None, [ptr]),
         ("cmol_session_acquire", ptr, [ptr]),
         ("cmol_session_release", None, [ptr]),
         ("cmol_session_pos", i, [ptr]),
@@ -98,9 +102,19 @@ def _check(code):
 
 
 class Model:
-    def __init__(self, path, max_ctx=2048, max_sessions=1):
-        err = C.c_int()
-        self._ptr = _lib.cmol_load(os.fsencode(path), _Config(max_ctx, max_sessions, 4, None, None), err)
+    def __init__(self, path, max_ctx=2048, max_sessions=1, cores=1, reply_cores=0):
+        """cores: used for reading; reply_cores: for replying, 0 = the same."""
+        err, cfg = C.c_int(), _Config(max_ctx, max_sessions, 4)
+        self._pool = None
+        if max(cores, reply_cores) > 1:
+            self._pool = _lib.cmol_threads_create(max(cores, reply_cores))
+            if not self._pool:
+                raise OSError("can't start threads")
+            cfg.parallel = C.cast(_lib.cmol_threads_run, C.c_void_p)
+            cfg.parallel_ud, cfg.prompt_cores, cfg.reply_cores = self._pool, cores, reply_cores
+        self._ptr = _lib.cmol_load(os.fsencode(path), cfg, err)
+        if not self._ptr:
+            self.close()
         _check(err.value)
 
     def chat(self, system=None, tools=None, **options):
@@ -116,6 +130,8 @@ class Model:
         if self._ptr:
             _lib.cmol_free(self._ptr)
             self._ptr = None
+        _lib.cmol_threads_free(self._pool)
+        self._pool = None
 
 
 class Chat:

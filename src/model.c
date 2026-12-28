@@ -25,7 +25,7 @@
  *   q[n_heads*d_head]       Q projection, then concatenated attention output
  *   k_buf[kv_dim]           K projection   (kv_dim = n_kv_heads*d_head)
  *   v_buf[kv_dim]           V projection
- *   scores[max_ctx]         attention score scratch
+ *   scores[cores*max_ctx]   attention score scratch, for each core
  *   attn_out[d_model]       attention output (reused for ffn down)
  *   ffn_gate[d_ffn]         gate activation
  *   ffn_up[d_ffn]           up activation
@@ -165,12 +165,37 @@ void cmol_rope_apply_split(float *q, float *k,
     rope_rotate(k, n_kv_heads, head_dim, pos, freq_base, 1);
 }
 
-size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx, int batch) {
+size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx, int batch, int cores) {
     size_t per_token = 3u * (size_t)hp->d_model
          + (size_t)hp->n_heads * (size_t)hp->d_head
          + 2u * (size_t)hp->n_kv_heads * (size_t)hp->d_head
          + 2u * (size_t)hp->d_ffn;
-    return (size_t)batch * per_token + (size_t)max_ctx + (size_t)hp->vocab_size;
+    return (size_t)batch * per_token + (size_t)cores * (size_t)max_ctx
+         + (size_t)hp->vocab_size;
+}
+
+typedef struct {
+    const cmol_kernels_t *kn;
+    const cmol_tensor_t  *gate_w, *up_w;
+    const float          *x;
+    float                *gate, *up;
+    int                   n, d, d_ffn;
+} ffn_args_t;
+
+/* Rows of gate and up, and their product in `gate`. */
+static void ffn_share(void *arg, int i, int n) {
+    const ffn_args_t *f = (const ffn_args_t *)arg;
+    int from = cmol_share(f->d_ffn, i, n, CMOL_ROW_UNIT);
+    int to   = cmol_share(f->d_ffn, i + 1, n, CMOL_ROW_UNIT);
+    int t;
+    cmol_matmul_rows(f->kn, f->gate, f->gate_w->data, f->x, f->d_ffn, f->d, f->n,
+                     f->gate_w->dtype, from, to);
+    cmol_matmul_rows(f->kn, f->up, f->up_w->data, f->x, f->d_ffn, f->d, f->n,
+                     f->up_w->dtype, from, to);
+    for (t = 0; t < f->n; t++) {
+        float *gate = f->gate + t * f->d_ffn + from;
+        cmol_swiglu(gate, f->up + t * f->d_ffn + from, gate, to - from);
+    }
 }
 
 /* =========================================================================
@@ -191,7 +216,8 @@ static float *model_run(const cmol_model_t  *model,
     if (!model || !session || n < 1) return NULL;
 
     const cmol_hparams_t *hp       = &model->hparams;
-    const cmol_kernels_t *kn       = &model->kernels;
+    cmol_kernels_t        kern     = model->kernels;
+    const cmol_kernels_t *kn       = &kern;
     cmol_tensor_t        *tensors  = model->tensors;
     int                   n_tens   = model->n_tensors;
     cmol_kvcache_t       *kvcache  = &session->kvcache;
@@ -203,6 +229,10 @@ static float *model_run(const cmol_model_t  *model,
     int i, t;
     float residual = hp->residual_scale != 0.0f ? hp->residual_scale : 1.0f;
 
+    kern.cores.fn = model->cfg.parallel;
+    kern.cores.ud = model->cfg.parallel_ud;
+    kern.cores.n  = want_logits ? model->cfg.reply_cores : model->cfg.prompt_cores;
+
     /* Scratch layout (see file-top comment for the full table) */
     float *scratch   = session->scratch;
     float *x         = scratch;                           /* [d]       */
@@ -210,8 +240,8 @@ static float *model_run(const cmol_model_t  *model,
     float *q_buf     = xnorm    + n * d;                 /* [heads*d_head] */
     float *k_buf     = q_buf    + n * hp->n_heads * hp->d_head; /* [kv]  */
     float *v_buf     = k_buf    + n * kv;                /* [kv]      */
-    float *scores    = v_buf    + n * kv;                /* [ctx]     */
-    float *attn_out  = scores   + ctx;                   /* [d]       */
+    float *scores    = v_buf    + n * kv;                /* [cores*ctx] */
+    float *attn_out  = scores   + cmol_max_cores(&model->cfg) * ctx;                   /* [d]       */
     float *ffn_gate  = attn_out + n * d;                 /* [d_ffn]   */
     float *ffn_up    = ffn_gate + n * d_ffn;             /* [d_ffn]   */
     float *logits    = ffn_up   + n * d_ffn;             /* [vocab_size] */
@@ -264,12 +294,12 @@ static float *model_run(const cmol_model_t  *model,
             cmol_rms_norm(x + t * d, (float *)ffn_norm->data, xnorm + t * d,
                           d, hp->rms_norm_eps);
 
-        cmol_matmul_tokens(kn, ffn_gate, ffn_gate_w->data, xnorm,
-                           d_ffn, d, n, ffn_gate_w->dtype);
-        cmol_matmul_tokens(kn, ffn_up,   ffn_up_w->data,   xnorm,
-                           d_ffn, d, n, ffn_up_w->dtype);
-
-        cmol_swiglu(ffn_gate, ffn_up, ffn_gate, n * d_ffn); /* result in ffn_gate */
+        {
+            ffn_args_t f;
+            f.kn = kn; f.gate_w = ffn_gate_w; f.up_w = ffn_up_w; f.x = xnorm;
+            f.gate = ffn_gate; f.up = ffn_up; f.n = n; f.d = d; f.d_ffn = d_ffn;
+            cmol_run_split(&kn->cores, ffn_share, &f); /* result in ffn_gate */
+        }
 
         /* ffn_down: [d_model × d_ffn] · ffn_gate → attn_out (reused buf) */
         cmol_matmul_tokens(kn, attn_out, ffn_down_w->data, ffn_gate,
@@ -292,8 +322,8 @@ static float *model_run(const cmol_model_t  *model,
     if (!lm_head && hp->tie_embeddings) lm_head = embd; /* tied embeddings */
     if (!lm_head) return NULL;
 
-    kn->matmul(logits, lm_head->data, xnorm,
-               hp->vocab_size, d, 1, lm_head->dtype);
+    cmol_matmul_tokens(kn, logits, lm_head->data, xnorm,
+                       hp->vocab_size, d, 1, lm_head->dtype);
     if (hp->logit_scale != 0.0f)
         for (i = 0; i < hp->vocab_size; i++) logits[i] /= hp->logit_scale;
 

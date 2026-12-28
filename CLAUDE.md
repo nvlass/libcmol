@@ -36,7 +36,7 @@ CMOL_TEST_GGUF=models/SmolLM2-135M-Instruct-Q4_K_M.gguf make test
 
 ```
 platform.c → arena.c → gguf.c → tokenizer.c → quant.c
-           → model.c → attn.c → sampler.c → grammar.c → api.c → save.c → chat.c
+           → model.c → attn.c → sampler.c → grammar.c → api.c → save.c → threads.c → chat.c
 ```
 
 `model.c` **MUST** precede `attn.c`: `attn.c` calls static helpers defined in `model.c`
@@ -114,6 +114,16 @@ Each kernel uses `__attribute__((target(...)))` — no global `-march` required 
   identical (except rounding for rows > `NEON_CHUNK4`/`INT_CHUNK4`, split into more passes). Change both at once, and time N = 1 too: that is the reply speed
 - `cmol_matmul_tokens()` stores tokens one after the other, unlike `matmul`'s `n` (columns)
 - Tokens of a batch write all their K/V first; each then attends only up to its own position
+
+### Several cores
+
+- `cmol_run_split()` runs a task once per core through `cfg.parallel`; `kn->cores` is set per pass in `model_run()`
+  (`prompt_cores`, or `reply_cores` when logits are wanted). `threads.c` is one possible `parallel`, public API only
+- Split: rows of each matmul (`cmol_matmul_rows()`, multiples of `CMOL_ROW_UNIT`), query heads in attention.
+  Shares must not change any result; `test_threads` compares saved sessions bit for bit
+- Every split costs a hand-over, so put neighbouring steps in one task (`qkv_share`, `ffn_share`)
+- A new field in `cmol_config_t` also goes into `bindings/python/cmol.py` and the Python example in the guide:
+  a shorter struct there makes the library read past its end
 
 ### SmolLM3 Features
 

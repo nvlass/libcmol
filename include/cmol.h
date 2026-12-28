@@ -88,6 +88,22 @@ typedef enum {
 typedef void (*cmol_log_fn_t)(int level, const char *msg, void *userdata);
 
 /* =========================================================================
+ * Several cores  (optional)
+ *
+ * libcmol starts no threads.  To use more than one core, supply a function
+ * that calls task(arg, i, n) once for every i from 0 to n-1, in any order and
+ * at the same time if it can, and returns when all calls have returned.
+ * cmol_threads.h has one for POSIX threads.
+ *
+ * It runs hundreds of times per token, so it has to hand over work within
+ * microseconds.  Results don't depend on the number of cores.
+ * ====================================================================== */
+
+typedef void (*cmol_task_fn_t)(void *arg, int i, int n);
+typedef void (*cmol_parallel_fn_t)(void *userdata, cmol_task_fn_t task,
+                                   void *arg, int n);
+
+/* =========================================================================
  * Configuration  (passed to cmol_load)
  * ====================================================================== */
 
@@ -97,12 +113,18 @@ typedef struct {
     int           prefill_chunk; /* prompt tokens per cmol_step: 4, or 1  */
     cmol_log_fn_t log_fn;        /* optional log callback; NULL = silent  */
     void         *log_ud;        /* passed through to log_fn              */
+    cmol_parallel_fn_t parallel; /* NULL = one core                       */
+    void         *parallel_ud;   /* passed through to parallel            */
+    int           prompt_cores;  /* pieces to split work into: reading    */
+    int           reply_cores;   /* replying, often limited by memory     */
+                                 /* speed; 0 = same as prompt_cores       */
 } cmol_config_t;
 
 /* Sensible defaults for interactive / REPL use */
 #define CMOL_DEFAULT_CONFIG \
     { .max_ctx = 2048, .max_sessions = 4, .prefill_chunk = 4, \
-      .log_fn = NULL, .log_ud = NULL }
+      .log_fn = NULL, .log_ud = NULL, .parallel = NULL, .parallel_ud = NULL, \
+      .prompt_cores = 1, .reply_cores = 0 }
 
 /* =========================================================================
  * Generation parameters  (passed per-call to cmol_generate)

@@ -6,16 +6,18 @@
  *   - Pool exhaustion: N+1 threads, one must get NULL
  *   - Session bitmask round-trips
  *   - Session release + re-acquire correctness
+ *   - cmol_threads: every piece runs exactly once, also with two callers
  *
  * Live tests (CMOL_TEST_GGUF=<path>):
  *   - N concurrent threads each acquire a session, run cmol_generate,
  *     release; outputs are independent and all threads return CMOL_OK.
+ *   - Several cores: same reply, keys and values as with one
  *   - Stress: 8 rounds of concurrent generation with session reuse.
  *
  * Compile: cc -std=c99 ... test_threads.c build/cmol_d.o -lpthread
  */
 
-#include "../include/cmol.h"
+#include "../include/cmol_threads.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -290,11 +292,128 @@ static void live_test_session_independence(cmol_model_t *m) {
  * main
  * ====================================================================== */
 
+/* ── cmol_threads ────────────────────────────────────────────────────────── */
+
+#define MAX_PIECES 40
+
+typedef struct { int hits[MAX_PIECES]; int n, bad; } job_t;
+
+static void job_task(void *arg, int i, int n) {
+    job_t *j = (job_t *)arg;
+    if (n != j->n || i < 0 || i >= n) __atomic_store_n(&j->bad, 1, __ATOMIC_RELAXED);
+    else j->hits[i]++;
+}
+
+typedef struct { cmol_threads_t *pool; int seed, bad; } caller_t;
+
+static void *job_caller(void *arg) {
+    caller_t *c = (caller_t *)arg;
+    int       r, i;
+    for (r = 0; r < 3000; r++) {
+        job_t j;
+        memset(&j, 0, sizeof j);
+        j.n = 1 + (r * 7 + c->seed) % MAX_PIECES;
+        cmol_threads_run(c->pool, job_task, &j, j.n);
+        for (i = 0; i < MAX_PIECES; i++) if (j.hits[i] != (i < j.n)) j.bad = 1;
+        if (j.bad) c->bad = 1;
+    }
+    return NULL;
+}
+
+static void test_thread_pool(void) {
+    int n, ok = 1, two_ok = 1;
+    printf("\n[Thread pool]\n");
+    for (n = 1; n <= 6; n++) {
+        cmol_threads_t *pool = cmol_threads_create(n);
+        caller_t        a = { pool, 1, 0 }, b = { pool, 2, 0 };
+        pthread_t       t;
+        if (!pool) { ok = 0; break; }
+        job_caller(&a);
+        if (a.bad) ok = 0;
+        pthread_create(&t, NULL, job_caller, &b);
+        job_caller(&a);
+        pthread_join(t, NULL);
+        if (a.bad || b.bad) two_ok = 0;
+        cmol_threads_free(pool);
+    }
+    CHECK(ok,     "every piece runs exactly once, 1 to 6 threads");
+    CHECK(two_ok, "the same with two callers at once");
+    CHECK(!cmol_threads_create(0), "no pool of 0 threads");
+    cmol_threads_free(NULL);
+}
+
+/* One thread, last piece first: results may not depend on the order. */
+static void run_backwards(void *ud, cmol_task_fn_t task, void *arg, int n) {
+    int i;
+    ++*(int *)ud;
+    for (i = n - 1; i >= 0; i--) task(arg, i, n);
+}
+
+typedef struct { uint8_t *p; size_t len, cap; } mem_t;
+
+static int mem_write(void *ud, const void *data, size_t n) {
+    mem_t *m = (mem_t *)ud;
+    if (m->len + n > m->cap) {
+        uint8_t *p = (uint8_t *)realloc(m->p, m->cap = 2 * (m->len + n));
+        if (!p) return -1;
+        m->p = p;
+    }
+    memcpy(m->p + m->len, data, n);
+    m->len += n;
+    return 0;
+}
+
+/* The saved session holds all keys, values and the last token. */
+static mem_t state_with(const char *path, cmol_parallel_fn_t fn, void *ud,
+                        int prompt_cores, int reply_cores) {
+    cmol_config_t     cfg = CMOL_DEFAULT_CONFIG;
+    cmol_gen_params_t par = CMOL_DEFAULT_PARAMS;
+    mem_t             out = { NULL, 0, 0 };
+    cmol_model_t     *m;
+    cfg.max_sessions = 1;
+    cfg.max_ctx      = 128;
+    cfg.parallel     = fn;
+    cfg.parallel_ud  = ud;
+    cfg.prompt_cores = prompt_cores;
+    cfg.reply_cores  = reply_cores;
+    par.temperature    = 0.0f;
+    par.max_new_tokens = 12;
+    m = cmol_load(path, &cfg, NULL);
+    if (m) {
+        cmol_session_t *s = cmol_session_acquire(m);
+        if (cmol_generate(s, "The old miller walked along the river and counted his "
+                             "sheep before the sun went down.", &par, NULL, NULL) != CMOL_OK ||
+            cmol_session_save(s, mem_write, &out) != CMOL_OK) out.len = 0;
+        cmol_session_release(s);
+        cmol_free(m);
+    }
+    return out;
+}
+
+static void live_test_cores(const char *path) {
+    cmol_threads_t *pool  = cmol_threads_create(4);
+    int             calls = 0, unused = 0;
+    mem_t one, four, back, no_fn;
+    printf("\n[Live: several cores]\n");
+    one   = state_with(path, NULL, NULL, 1, 0);
+    four  = state_with(path, cmol_threads_run, pool, 4, 3);
+    back  = state_with(path, run_backwards, &calls, 5, 0);
+    no_fn = state_with(path, run_backwards, &unused, 1, 1);
+#define SAME(a) (one.len && (a).len == one.len && memcmp((a).p, one.p, one.len) == 0)
+    CHECK(SAME(four), "4 cores reading, 3 replying: bit for bit the same");
+    CHECK(SAME(back) && calls > 0, "5 pieces in reverse order: the same");
+    CHECK(SAME(no_fn) && unused == 0, "1 core: the function isn't called");
+#undef SAME
+    free(one.p); free(four.p); free(back.p); free(no_fn.p);
+    cmol_threads_free(pool);
+}
+
 int main(void) {
     printf("=== test_threads ===\n");
 
     test_mutex_stress();
     test_pool_bitmask();
+    test_thread_pool();
 
     const char *gguf_path = getenv("CMOL_TEST_GGUF");
     if (!gguf_path || !gguf_path[0]) {
@@ -320,6 +439,7 @@ int main(void) {
         live_test_concurrent_generate(m);
         cmol_free(m);
         PASS("cmol_free succeeded");
+        live_test_cores(gguf_path);
     }
 
 done:

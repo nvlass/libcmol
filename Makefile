@@ -68,7 +68,8 @@ $(SHARED_LIB): $(LIB_SRC) $(UNITY_DEPS) | $(BUILD)
 # ── tests ─────────────────────────────────────────────────────────────────
 test: $(BUILD)/cmol_t.o | $(BUILD_TESTS)
 	@$(CC) -std=c99 -Wall -Wextra -Wpedantic -c src/chat.c -o $(BUILD)/chat_alone.o \
-	  && echo "  OK    chat.c compiles on the public API alone"
+	  && $(CC) -std=c99 -Wall -Wextra -Wpedantic -c src/threads.c -o $(BUILD)/threads_alone.o \
+	  && echo "  OK    chat.c and threads.c compile on the public API alone"
 	@python3 tools/amalgamate.py | cmp -s - cmol_amalgam.h \
 	  || { echo "  FAIL  cmol_amalgam.h is out of date: run make amalgamate"; exit 1; }
 	@printf '#define CMOL_IMPLEMENTATION\n#include "../cmol_amalgam.h"\n' > $(BUILD)/amalgam.c; \
