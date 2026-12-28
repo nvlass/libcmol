@@ -26,6 +26,9 @@
 #include "grammar.c"
 #include "api.c"
 #include "save.c"
+#ifndef CMOL_NO_THREADS
+#  include "threads.c"  /* public API only */
+#endif
 #ifndef CMOL_NO_CHAT
 #  include "chat.c"  /* public API only */
 #endif

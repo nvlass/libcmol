@@ -102,6 +102,22 @@ typedef enum {
 typedef void (*cmol_log_fn_t)(int level, const char *msg, void *userdata);
 
 /* =========================================================================
+ * Several cores  (optional)
+ *
+ * libcmol starts no threads.  To use more than one core, supply a function
+ * that calls task(arg, i, n) once for every i from 0 to n-1, in any order and
+ * at the same time if it can, and returns when all calls have returned.
+ * cmol_threads.h has one for POSIX threads.
+ *
+ * It runs hundreds of times per token, so it has to hand over work within
+ * microseconds.  Results don't depend on the number of cores.
+ * ====================================================================== */
+
+typedef void (*cmol_task_fn_t)(void *arg, int i, int n);
+typedef void (*cmol_parallel_fn_t)(void *userdata, cmol_task_fn_t task,
+                                   void *arg, int n);
+
+/* =========================================================================
  * Configuration  (passed to cmol_load)
  * ====================================================================== */
 
@@ -111,12 +127,18 @@ typedef struct {
     int           prefill_chunk; /* prompt tokens per cmol_step: 4, or 1  */
     cmol_log_fn_t log_fn;        /* optional log callback; NULL = silent  */
     void         *log_ud;        /* passed through to log_fn              */
+    cmol_parallel_fn_t parallel; /* NULL = one core                       */
+    void         *parallel_ud;   /* passed through to parallel            */
+    int           prompt_cores;  /* pieces to split work into: reading    */
+    int           reply_cores;   /* replying, often limited by memory     */
+                                 /* speed; 0 = same as prompt_cores       */
 } cmol_config_t;
 
 /* Sensible defaults for interactive / REPL use */
 #define CMOL_DEFAULT_CONFIG \
     { .max_ctx = 2048, .max_sessions = 4, .prefill_chunk = 4, \
-      .log_fn = NULL, .log_ud = NULL }
+      .log_fn = NULL, .log_ud = NULL, .parallel = NULL, .parallel_ud = NULL, \
+      .prompt_cores = 1, .reply_cores = 0 }
 
 /* =========================================================================
  * Generation parameters  (passed per-call to cmol_generate)
@@ -805,6 +827,56 @@ size_t cmol_chat_sizeof(void);
 
 #endif /* CMOL_NO_CHAT */
 
+#ifndef CMOL_NO_THREADS
+
+/*
+ * cmol_threads.h — a small thread pool for libcmol (POSIX threads)
+ *
+ *   cmol_threads_t *pool = cmol_threads_create(4);
+ *   cmol_config_t   cfg  = CMOL_DEFAULT_CONFIG;
+ *   cfg.parallel     = cmol_threads_run;
+ *   cfg.parallel_ud  = pool;
+ *   cfg.prompt_cores = 4;
+ *   cfg.reply_cores  = 2;
+ *   ... cmol_load(), use, cmol_free() ...
+ *   cmol_threads_free(pool);
+ *
+ * Optional: any function that fits cmol_parallel_fn_t can take its place.
+ * Left out with CMOL_NO_THREADS.
+ */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct cmol_threads cmol_threads_t;
+
+/*
+ * cmol_threads_create — a pool in which `n` threads work at once: the one that
+ * calls cmol_step, and n - 1 new ones.  NULL if they can't be created.
+ */
+cmol_threads_t *cmol_threads_create(int n);
+
+/* Free every model that uses the pool first.  Safe to call with NULL. */
+void cmol_threads_free(cmol_threads_t *pool);
+
+/*
+ * cmol_threads_run — the cmol_parallel_fn_t of this pool (the first argument).
+ *
+ * One caller at a time gets the extra threads.  If two sessions generate at
+ * once, the other one does its work on its own thread meanwhile.
+ *
+ * Between two pieces of work the threads wait busily for a moment (well under
+ * a millisecond), then sleep.
+ */
+void cmol_threads_run(void *pool, cmol_task_fn_t task, void *arg, int n);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CMOL_NO_THREADS */
+
 #ifdef CMOL_IMPLEMENTATION
 
 /* ===== src/platform.h ===== */
@@ -1149,14 +1221,33 @@ typedef void (*cmol_matmul_fn_t)(
         cmol_dtype_t  dtype);
 
 /* Four tokens at once, quantised weights only: b holds 4 vectors of k values
- * one after the other, out 4 of m. */
-typedef void (*cmol_matmul4_fn_t)(float *out, const void *a, const float *b,
-                                  int m, int k, cmol_dtype_t dtype);
+ * one after the other.  The m results of token t start at out + t * stride. */
+typedef void (*cmol_matmul4_fn_t)(float *out, int stride, const void *a,
+                                  const float *b, int m, int k, cmol_dtype_t dtype);
+
+/* How to split the current pass over several cores. */
+typedef struct {
+    cmol_parallel_fn_t fn;
+    void              *ud;
+    int                n;    /* < 2: one core, fn is not used */
+} cmol_cores_t;
+
+static inline void cmol_run_split(const cmol_cores_t *c, cmol_task_fn_t task, void *arg) {
+    if (c->n > 1) c->fn(c->ud, task, arg, c->n);
+    else          task(arg, 0, 1);
+}
+
+/* Where share i of n starts; share i ends where i + 1 starts.  Multiples of
+ * `unit`, except the end. */
+static inline int cmol_share(int total, int i, int n, int unit) {
+    return i >= n ? total : (int)((long long)total * i / n) / unit * unit;
+}
 
 typedef struct {
     cmol_matmul_fn_t  matmul;
     cmol_matmul4_fn_t matmul4; /* NULL: this CPU's kernel has none */
     const char      *name;    /* avx512|avx2|neon-dotprod|neon|scalar     */
+    cmol_cores_t      cores;   /* set for each pass, see model_run()       */
 } cmol_kernels_t;
 
 /* =========================================================================
@@ -1165,6 +1256,7 @@ typedef struct {
 
 /* Maximum concurrent sessions; pool bitmask fits in uint32_t. */
 #define CMOL_MAX_SESSIONS 32
+#define CMOL_MAX_CORES    64
 
 struct cmol_model {
     cmol_hparams_t    hparams;
@@ -1185,6 +1277,11 @@ struct cmol_model {
     cmol_mutex_t         pool_lock;
     uint32_t             pool_free;  /* bitmask: bit i set = slot i free  */
 };
+
+static inline int cmol_max_cores(const cmol_config_t *c) {
+    int n = c->prompt_cores > c->reply_cores ? c->prompt_cores : c->reply_cores;
+    return n > 1 ? n : 1;
+}
 
 /* =========================================================================
  * Session handle  (opaque struct cmol_session in public API)
@@ -1418,10 +1515,18 @@ void cmol_dequant_row(const void *src, float *dst, int n, cmol_dtype_t dtype);
 /*
  * cmol_matmul_tokens — a[m][k] times each of n vectors, stored one after the
  * other in b and out.  Same results as n calls of kn->matmul, but faster for
- * every four tokens if the CPU's kernel supports it.
+ * every four tokens if the CPU's kernel supports it.  Split over kn->cores.
  */
 void cmol_matmul_tokens(const cmol_kernels_t *kn, float *out, const void *a,
                         const float *b, int m, int k, int n, cmol_dtype_t dtype);
+
+/* Rows from .. to-1 of the same, on the calling thread.  `out` is still the
+ * start of the whole result.  Cores that share a cache line slow each other
+ * down, so split rows at multiples of CMOL_ROW_UNIT (64 bytes of output). */
+#define CMOL_ROW_UNIT 16
+void cmol_matmul_rows(const cmol_kernels_t *kn, float *out, const void *a,
+                      const float *b, int m, int k, int n, cmol_dtype_t dtype,
+                      int from, int to);
 
 /* ---- Kernel implementations (one per SIMD level) ---------------------- */
 
@@ -1433,7 +1538,7 @@ void cmol_matmul_scalar(float *out, const void *a, const float *b,
 void cmol_matmul_int   (float *out, const void *a, const float *b,
                          int m, int k, int n, cmol_dtype_t dtype);
 
-void cmol_matmul4_int  (float *out, const void *a, const float *b,
+void cmol_matmul4_int  (float *out, int stride, const void *a, const float *b,
                          int m, int k, cmol_dtype_t dtype);
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1446,7 +1551,7 @@ void cmol_matmul_avx512(float *out, const void *a, const float *b,
 #if defined(__ARM_NEON) || defined(__aarch64__)
 void cmol_matmul_neon  (float *out, const void *a, const float *b,
                          int m, int k, int n, cmol_dtype_t dtype);
-void cmol_matmul4_neon (float *out, const void *a, const float *b,
+void cmol_matmul4_neon (float *out, int stride, const void *a, const float *b,
                          int m, int k, cmol_dtype_t dtype);
 #endif
 
@@ -1454,7 +1559,7 @@ void cmol_matmul4_neon (float *out, const void *a, const float *b,
 /* Requires SDOT — call only when cmol_detect_cpu().dotprod is set. */
 void cmol_matmul_neon_dotprod(float *out, const void *a, const float *b,
                                int m, int k, int n, cmol_dtype_t dtype);
-void cmol_matmul4_neon_dotprod(float *out, const void *a, const float *b,
+void cmol_matmul4_neon_dotprod(float *out, int stride, const void *a, const float *b,
                                 int m, int k, cmol_dtype_t dtype);
 #endif
 
@@ -1483,7 +1588,7 @@ void cmol_matmul4_neon_dotprod(float *out, const void *a, const float *b,
  *   q       [n][hp->n_heads * hp->d_head]  (d_model for most models)
  *   k_buf   [n][hp->n_kv_heads * hp->d_head]
  *   v_buf   [n][hp->n_kv_heads * hp->d_head]
- *   scores  [kvcache->max_tokens]
+ *   scores  [kn->cores.n][kvcache->max_tokens]
  *   out     [n][hp->d_model]
  */
 void cmol_attn_forward(const cmol_hparams_t *hp,
@@ -1546,7 +1651,7 @@ cmol_err_t cmol_model_prefill(const cmol_model_t  *model,
                               int                  pos);
 
 /* Floats needed in session->scratch (layout: see model.c). */
-size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx, int batch);
+size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx, int batch, int cores);
 
 /* ---- Primitive ops exposed for unit testing --------------------------- */
 
@@ -3962,14 +4067,15 @@ INT_ROW void int_row_q6_k(const q6_k_block_t *w, const int_act_t *act, int nb,
     }
 }
 
-INT_ROW void int_matmul(float *out, const void *a, const float *b, int m, int k,
-                        cmol_dtype_t dtype, const int_act_t *act, int chunk,
-                        const int N) {
+INT_ROW void int_matmul(float *out, int stride, const void *a, const float *b,
+                        int m, int k, cmol_dtype_t dtype, const int_act_t *act,
+                        int chunk, const int N) {
     size_t bsz;
     int    bs        = block_params(dtype, &bsz), used = k - k % bs, k0, mi, t;
     size_t row_bytes = (size_t)(k / bs) * bsz;
 
-    for (mi = 0; mi < m * N; mi++) out[mi] = 0.0f;
+    EACH_TOKEN(t, N)
+        for (mi = 0; mi < m; mi++) out[(size_t)t * stride + mi] = 0.0f;
 
     for (k0 = 0; k0 < used; k0 += chunk) {
         int            len = used - k0 < chunk ? used - k0 : chunk;
@@ -3987,7 +4093,7 @@ INT_ROW void int_matmul(float *out, const void *a, const float *b, int m, int k,
             case CMOL_DTYPE_Q6_K: int_row_q6_k((const q6_k_block_t *)w, act, nb, acc, N); break;
             default: break;
             }
-            EACH_TOKEN(t, N) out[(size_t)t * m + mi] += acc[t];
+            EACH_TOKEN(t, N) out[(size_t)t * stride + mi] += acc[t];
         }
     }
 }
@@ -3999,16 +4105,16 @@ void cmol_matmul_int(float *out, const void *a, const float *b,
     int_act_t act;
     act.d = d; act.sums = sums; act.q = q;
     if (n != 1 || !is_quantised(dtype)) cmol_matmul_scalar(out, a, b, m, k, n, dtype);
-    else int_matmul(out, a, b, m, k, dtype, &act, INT_CHUNK, 1);
+    else int_matmul(out, m, a, b, m, k, dtype, &act, INT_CHUNK, 1);
 }
 
-void cmol_matmul4_int(float *out, const void *a, const float *b,
+void cmol_matmul4_int(float *out, int stride, const void *a, const float *b,
                        int m, int k, cmol_dtype_t dtype) {
     float     d[4 * INT_CHUNK4 / 32];
     int16_t   sums[4 * INT_CHUNK4 / 16], q[4 * INT_CHUNK4];
     int_act_t act;
     act.d = d; act.sums = sums; act.q = q;
-    int_matmul(out, a, b, m, k, dtype, &act, INT_CHUNK4, 4);
+    int_matmul(out, stride, a, b, m, k, dtype, &act, INT_CHUNK4, 4);
 }
 
 /* =========================================================================
@@ -4560,7 +4666,7 @@ TARGET static void neon_row_q6_k_##SUFFIX(const q6_k_block_t *w,               \
     }                                                                          \
 }                                                                              \
                                                                                \
-TARGET static void neon_matmul_int_##SUFFIX(float *out, const void *a,         \
+TARGET static void neon_matmul_int_##SUFFIX(float *out, int stride, const void *a,\
                                             const float *b, int m, int k,      \
                                             cmol_dtype_t dtype) {              \
     size_t     bsz;                                                            \
@@ -4575,7 +4681,8 @@ TARGET static void neon_matmul_int_##SUFFIX(float *out, const void *a,         \
     EACH_TOKEN(t, N) {                                                         \
         act[t].d = d[t]; act[t].sums = sums[t]; act[t].q = q[t];               \
     }                                                                          \
-    for (mi = 0; mi < m * N; mi++) out[mi] = 0.0f;                             \
+    EACH_TOKEN(t, N)                                                           \
+        for (mi = 0; mi < m; mi++) out[(size_t)t * stride + mi] = 0.0f;        \
                                                                                \
     for (k0 = 0; k0 < used; k0 += CHUNK) {                                     \
         int            len = used - k0 < CHUNK ? used - k0 : CHUNK;            \
@@ -4596,7 +4703,7 @@ TARGET static void neon_matmul_int_##SUFFIX(float *out, const void *a,         \
             default:                                                           \
                 neon_row_q6_k_##SUFFIX((const q6_k_block_t *)w, act, nb, sum); break;\
             }                                                                  \
-            EACH_TOKEN(t, N) out[(size_t)t * m + mi] += sum[t];                \
+            EACH_TOKEN(t, N) out[(size_t)t * stride + mi] += sum[t];           \
         }                                                                      \
     }                                                                          \
 }
@@ -4606,13 +4713,13 @@ NEON_DEFINE_INT_KERNEL(mull4, , neon_dot_mull, 4, NEON_CHUNK4)
 
 void cmol_matmul_neon(float *out, const void *a, const float *b,
                        int m, int k, int n, cmol_dtype_t dtype) {
-    if (n == 1 && is_quantised(dtype)) neon_matmul_int_mull(out, a, b, m, k, dtype);
+    if (n == 1 && is_quantised(dtype)) neon_matmul_int_mull(out, m, a, b, m, k, dtype);
     else                        matmul_neon_f32(out, a, b, m, k, n, dtype);
 }
 
-void cmol_matmul4_neon(float *out, const void *a, const float *b,
+void cmol_matmul4_neon(float *out, int stride, const void *a, const float *b,
                         int m, int k, cmol_dtype_t dtype) {
-    neon_matmul_int_mull4(out, a, b, m, k, dtype);
+    neon_matmul_int_mull4(out, stride, a, b, m, k, dtype);
 }
 
 #if defined(__aarch64__)
@@ -4632,27 +4739,56 @@ NEON_DEFINE_INT_KERNEL(sdot4, NEON_TARGET_DOTPROD, vdotq_s32, 4, NEON_CHUNK4)
 
 void cmol_matmul_neon_dotprod(float *out, const void *a, const float *b,
                                int m, int k, int n, cmol_dtype_t dtype) {
-    if (n == 1 && is_quantised(dtype)) neon_matmul_int_sdot(out, a, b, m, k, dtype);
+    if (n == 1 && is_quantised(dtype)) neon_matmul_int_sdot(out, m, a, b, m, k, dtype);
     else                        matmul_neon_f32(out, a, b, m, k, n, dtype);
 }
 
-void cmol_matmul4_neon_dotprod(float *out, const void *a, const float *b,
+void cmol_matmul4_neon_dotprod(float *out, int stride, const void *a, const float *b,
                                 int m, int k, cmol_dtype_t dtype) {
-    neon_matmul_int_sdot4(out, a, b, m, k, dtype);
+    neon_matmul_int_sdot4(out, stride, a, b, m, k, dtype);
 }
 
 #endif /* __aarch64__ */
 
 #endif /* ARM_NEON */
 
-void cmol_matmul_tokens(const cmol_kernels_t *kn, float *out, const void *a,
-                        const float *b, int m, int k, int n, cmol_dtype_t dtype) {
-    int t = 0;
+void cmol_matmul_rows(const cmol_kernels_t *kn, float *out, const void *a,
+                      const float *b, int m, int k, int n, cmol_dtype_t dtype,
+                      int from, int to) {
+    size_t         bsz;
+    int            bs = block_params(dtype, &bsz), rows = to - from, t = 0;
+    const uint8_t *w  = (const uint8_t *)a + (size_t)from * (size_t)(k / bs) * bsz;
+    if (rows <= 0) return;
+    out += from;
     if (kn->matmul4 && is_quantised(dtype))
         for (; t + 4 <= n; t += 4)
-            kn->matmul4(out + (size_t)t * m, a, b + (size_t)t * k, m, k, dtype);
+            kn->matmul4(out + (size_t)t * m, m, w, b + (size_t)t * k, rows, k, dtype);
     for (; t < n; t++)
-        kn->matmul(out + (size_t)t * m, a, b + (size_t)t * k, m, k, 1, dtype);
+        kn->matmul(out + (size_t)t * m, w, b + (size_t)t * k, rows, k, 1, dtype);
+}
+
+typedef struct {
+    const cmol_kernels_t *kn;
+    float                *out;
+    const void           *a;
+    const float          *b;
+    int                   m, k, n;
+    cmol_dtype_t          dtype;
+} matmul_args_t;
+
+static void matmul_share(void *arg, int i, int n) {
+    const matmul_args_t *c = (const matmul_args_t *)arg;
+    cmol_matmul_rows(c->kn, c->out, c->a, c->b, c->m, c->k, c->n, c->dtype,
+                     cmol_share(c->m, i, n, CMOL_ROW_UNIT),
+                     cmol_share(c->m, i + 1, n, CMOL_ROW_UNIT));
+}
+
+void cmol_matmul_tokens(const cmol_kernels_t *kn, float *out, const void *a,
+                        const float *b, int m, int k, int n, cmol_dtype_t dtype) {
+    matmul_args_t c;
+    c.kn = kn; c.out = out; c.a = a; c.b = b;
+    c.m = m; c.k = k; c.n = n; c.dtype = dtype;
+    cmol_run_split(&kn->cores, matmul_share, &c);
 }
 
 /* =========================================================================
@@ -4665,7 +4801,7 @@ void cmol_matmul_tokens(const cmol_kernels_t *kn, float *out, const void *a,
 cmol_kernels_t cmol_kernels_select(void) {
     cmol_kernels_t kn;
     cmol_cpu_t     cpu = cmol_detect_cpu();
-    kn.matmul4 = NULL;
+    memset(&kn, 0, sizeof kn);
 
 #if defined(__x86_64__) || defined(_M_X64)
     if (cpu.avx512f) {
@@ -4732,7 +4868,7 @@ cmol_kernels_t cmol_kernels_select(void) {
  *   q[n_heads*d_head]       Q projection, then concatenated attention output
  *   k_buf[kv_dim]           K projection   (kv_dim = n_kv_heads*d_head)
  *   v_buf[kv_dim]           V projection
- *   scores[max_ctx]         attention score scratch
+ *   scores[cores*max_ctx]   attention score scratch, for each core
  *   attn_out[d_model]       attention output (reused for ffn down)
  *   ffn_gate[d_ffn]         gate activation
  *   ffn_up[d_ffn]           up activation
@@ -4870,12 +5006,37 @@ void cmol_rope_apply_split(float *q, float *k,
     rope_rotate(k, n_kv_heads, head_dim, pos, freq_base, 1);
 }
 
-size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx, int batch) {
+size_t cmol_scratch_floats(const cmol_hparams_t *hp, int max_ctx, int batch, int cores) {
     size_t per_token = 3u * (size_t)hp->d_model
          + (size_t)hp->n_heads * (size_t)hp->d_head
          + 2u * (size_t)hp->n_kv_heads * (size_t)hp->d_head
          + 2u * (size_t)hp->d_ffn;
-    return (size_t)batch * per_token + (size_t)max_ctx + (size_t)hp->vocab_size;
+    return (size_t)batch * per_token + (size_t)cores * (size_t)max_ctx
+         + (size_t)hp->vocab_size;
+}
+
+typedef struct {
+    const cmol_kernels_t *kn;
+    const cmol_tensor_t  *gate_w, *up_w;
+    const float          *x;
+    float                *gate, *up;
+    int                   n, d, d_ffn;
+} ffn_args_t;
+
+/* Rows of gate and up, and their product in `gate`. */
+static void ffn_share(void *arg, int i, int n) {
+    const ffn_args_t *f = (const ffn_args_t *)arg;
+    int from = cmol_share(f->d_ffn, i, n, CMOL_ROW_UNIT);
+    int to   = cmol_share(f->d_ffn, i + 1, n, CMOL_ROW_UNIT);
+    int t;
+    cmol_matmul_rows(f->kn, f->gate, f->gate_w->data, f->x, f->d_ffn, f->d, f->n,
+                     f->gate_w->dtype, from, to);
+    cmol_matmul_rows(f->kn, f->up, f->up_w->data, f->x, f->d_ffn, f->d, f->n,
+                     f->up_w->dtype, from, to);
+    for (t = 0; t < f->n; t++) {
+        float *gate = f->gate + t * f->d_ffn + from;
+        cmol_swiglu(gate, f->up + t * f->d_ffn + from, gate, to - from);
+    }
 }
 
 /* =========================================================================
@@ -4896,7 +5057,8 @@ static float *model_run(const cmol_model_t  *model,
     if (!model || !session || n < 1) return NULL;
 
     const cmol_hparams_t *hp       = &model->hparams;
-    const cmol_kernels_t *kn       = &model->kernels;
+    cmol_kernels_t        kern     = model->kernels;
+    const cmol_kernels_t *kn       = &kern;
     cmol_tensor_t        *tensors  = model->tensors;
     int                   n_tens   = model->n_tensors;
     cmol_kvcache_t       *kvcache  = &session->kvcache;
@@ -4908,6 +5070,10 @@ static float *model_run(const cmol_model_t  *model,
     int i, t;
     float residual = hp->residual_scale != 0.0f ? hp->residual_scale : 1.0f;
 
+    kern.cores.fn = model->cfg.parallel;
+    kern.cores.ud = model->cfg.parallel_ud;
+    kern.cores.n  = want_logits ? model->cfg.reply_cores : model->cfg.prompt_cores;
+
     /* Scratch layout (see file-top comment for the full table) */
     float *scratch   = session->scratch;
     float *x         = scratch;                           /* [d]       */
@@ -4915,8 +5081,8 @@ static float *model_run(const cmol_model_t  *model,
     float *q_buf     = xnorm    + n * d;                 /* [heads*d_head] */
     float *k_buf     = q_buf    + n * hp->n_heads * hp->d_head; /* [kv]  */
     float *v_buf     = k_buf    + n * kv;                /* [kv]      */
-    float *scores    = v_buf    + n * kv;                /* [ctx]     */
-    float *attn_out  = scores   + ctx;                   /* [d]       */
+    float *scores    = v_buf    + n * kv;                /* [cores*ctx] */
+    float *attn_out  = scores   + cmol_max_cores(&model->cfg) * ctx;                   /* [d]       */
     float *ffn_gate  = attn_out + n * d;                 /* [d_ffn]   */
     float *ffn_up    = ffn_gate + n * d_ffn;             /* [d_ffn]   */
     float *logits    = ffn_up   + n * d_ffn;             /* [vocab_size] */
@@ -4969,12 +5135,12 @@ static float *model_run(const cmol_model_t  *model,
             cmol_rms_norm(x + t * d, (float *)ffn_norm->data, xnorm + t * d,
                           d, hp->rms_norm_eps);
 
-        cmol_matmul_tokens(kn, ffn_gate, ffn_gate_w->data, xnorm,
-                           d_ffn, d, n, ffn_gate_w->dtype);
-        cmol_matmul_tokens(kn, ffn_up,   ffn_up_w->data,   xnorm,
-                           d_ffn, d, n, ffn_up_w->dtype);
-
-        cmol_swiglu(ffn_gate, ffn_up, ffn_gate, n * d_ffn); /* result in ffn_gate */
+        {
+            ffn_args_t f;
+            f.kn = kn; f.gate_w = ffn_gate_w; f.up_w = ffn_up_w; f.x = xnorm;
+            f.gate = ffn_gate; f.up = ffn_up; f.n = n; f.d = d; f.d_ffn = d_ffn;
+            cmol_run_split(&kn->cores, ffn_share, &f); /* result in ffn_gate */
+        }
 
         /* ffn_down: [d_model × d_ffn] · ffn_gate → attn_out (reused buf) */
         cmol_matmul_tokens(kn, attn_out, ffn_down_w->data, ffn_gate,
@@ -4997,8 +5163,8 @@ static float *model_run(const cmol_model_t  *model,
     if (!lm_head && hp->tie_embeddings) lm_head = embd; /* tied embeddings */
     if (!lm_head) return NULL;
 
-    kn->matmul(logits, lm_head->data, xnorm,
-               hp->vocab_size, d, 1, lm_head->dtype);
+    cmol_matmul_tokens(kn, logits, lm_head->data, xnorm,
+                       hp->vocab_size, d, 1, lm_head->dtype);
     if (hp->logit_scale != 0.0f)
         for (i = 0; i < hp->vocab_size; i++) logits[i] /= hp->logit_scale;
 
@@ -5078,6 +5244,65 @@ void cmol_attn_weighted_sum(float *restrict out, const float *restrict scores,
         for (i = 0; i < d_head; i++) out[i] += scores[t] * v[i];
 }
 
+typedef struct {
+    const cmol_hparams_t *hp;
+    const cmol_kernels_t *kn;
+    const cmol_tensor_t  *wq, *wk, *wv;
+    const cmol_kvcache_t *kvcache;
+    const float          *xnorm;
+    float                *q, *k_buf, *v_buf, *scores;
+    int                   layer, pos, n;
+} attn_args_t;
+
+/* Rows of the Q, K and V projections. */
+static void qkv_share(void *arg, int i, int n) {
+    const attn_args_t *a = (const attn_args_t *)arg;
+    int d     = a->hp->d_model;
+    int q_dim = a->hp->n_heads * a->hp->d_head, kv_dim = a->hp->n_kv_heads * a->hp->d_head;
+    int q0  = cmol_share(q_dim,  i, n, CMOL_ROW_UNIT), q1  = cmol_share(q_dim,  i + 1, n, CMOL_ROW_UNIT);
+    int kv0 = cmol_share(kv_dim, i, n, CMOL_ROW_UNIT), kv1 = cmol_share(kv_dim, i + 1, n, CMOL_ROW_UNIT);
+    cmol_matmul_rows(a->kn, a->q,     a->wq->data, a->xnorm, q_dim,  d, a->n, a->wq->dtype, q0, q1);
+    cmol_matmul_rows(a->kn, a->k_buf, a->wk->data, a->xnorm, kv_dim, d, a->n, a->wk->dtype, kv0, kv1);
+    cmol_matmul_rows(a->kn, a->v_buf, a->wv->data, a->xnorm, kv_dim, d, a->n, a->wv->dtype, kv0, kv1);
+}
+
+/* Scaled dot-product attention for a share of the query heads.
+ *
+ * Each head's query is finished with once its scores are computed, so the
+ * head's output overwrites it: q ends up as the concatenated output.
+ *
+ * Everything that reads one KV head runs back to back (heads h .. end-1 of
+ * all tokens), while its keys and values are still in the CPU's cache. */
+static void heads_share(void *arg, int i, int n) {
+    const attn_args_t    *a      = (const attn_args_t *)arg;
+    const cmol_hparams_t *hp     = a->hp;
+    int                   d_head = hp->d_head, q_dim = hp->n_heads * d_head;
+    int                   last   = cmol_share(hp->n_heads, i + 1, n, 1);
+    float                *scores = a->scores + (size_t)i * a->kvcache->max_tokens;
+    float                 scale  = hp->attn_scale != 0.0f ? hp->attn_scale
+                                                          : 1.0f / sqrtf((float)d_head);
+    int t, h, end;
+
+    for (h = cmol_share(hp->n_heads, i, n, 1); h < last; h = end) {
+        int          h_kv = h * hp->n_kv_heads / hp->n_heads;   /* GQA head mapping */
+        size_t       at   = cmol_kv_at(hp, a->kvcache, a->layer, h_kv, 0);
+        const float *k    = a->kvcache->k + at, *v = a->kvcache->v + at;
+        for (end = h + 1; end < last && end * hp->n_kv_heads / hp->n_heads == h_kv; end++) {}
+
+        for (t = 0; t < a->n; t++) {
+            int    seqlen = a->pos + t + 1;   /* up to this token, not the later ones */
+            float *qh     = a->q + t * q_dim + h * d_head;
+            float *stop   = a->q + t * q_dim + end * d_head;
+            for (; qh < stop; qh += d_head) {
+                cmol_attn_scores(scores, qh, k, d_head, seqlen, d_head, scale);
+                cmol_softmax(scores, seqlen);
+                memset(qh, 0, (size_t)d_head * sizeof(float));
+                cmol_attn_weighted_sum(qh, scores, v, d_head, seqlen, d_head);
+            }
+        }
+    }
+}
+
 /*
  * cmol_attn_forward
  *
@@ -5104,7 +5329,8 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     int d_model    = hp->d_model;
     int kv_dim     = n_kv_heads * d_head;
     int q_dim      = n_heads * d_head;   /* may differ from d_model */
-    int t, h, h_kv, end;
+    int t, h, h_kv;
+    attn_args_t a;
 
     /* ── 1. Project Q, K, V ─────────────────────────────────────────── */
     cmol_tensor_t *wq = cmol__find_blk(tensors, n_tensors, layer, "attn_q.weight");
@@ -5116,9 +5342,10 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
         return;
     }
 
-    cmol_matmul_tokens(kn, q,     wq->data, xnorm, q_dim,  d_model, n, wq->dtype);
-    cmol_matmul_tokens(kn, k_buf, wk->data, xnorm, kv_dim, d_model, n, wk->dtype);
-    cmol_matmul_tokens(kn, v_buf, wv->data, xnorm, kv_dim, d_model, n, wv->dtype);
+    a.hp = hp; a.kn = kn; a.wq = wq; a.wk = wk; a.wv = wv; a.kvcache = kvcache;
+    a.xnorm = xnorm; a.q = q; a.k_buf = k_buf; a.v_buf = v_buf; a.scores = scores;
+    a.layer = layer; a.pos = pos; a.n = n;
+    cmol_run_split(&kn->cores, qkv_share, &a);
 
     /* ── 2. Optional QK normalization (SmolLM3 / Falcon3 style) ─────── */
     {
@@ -5161,33 +5388,7 @@ void cmol_attn_forward(const cmol_hparams_t *hp,
     }
 
     /* ── 5. GQA scaled dot-product attention ────────────────────────── */
-    float scale  = hp->attn_scale != 0.0f ? hp->attn_scale
-                                          : 1.0f / sqrtf((float)d_head);
-
-    /* Each head's query is finished with once its scores are computed, so the
-     * head's output overwrites it: q ends up as the concatenated output.
-     *
-     * Everything that reads one KV head runs back to back (heads h .. end-1 of
-     * all tokens), while its keys and values are still in the CPU's cache. */
-    for (h = 0; h < n_heads; h = end) {
-        const float *k, *v;
-        h_kv = h * n_kv_heads / n_heads;   /* GQA head mapping */
-        for (end = h + 1; end < n_heads && end * n_kv_heads / n_heads == h_kv; end++) {}
-        k = kvcache->k + cmol_kv_at(hp, kvcache, layer, h_kv, 0);
-        v = kvcache->v + cmol_kv_at(hp, kvcache, layer, h_kv, 0);
-
-        for (t = 0; t < n; t++) {
-            int    seqlen = pos + t + 1;   /* up to this token, not the later ones */
-            float *qh     = q + t * q_dim + h * d_head;
-            float *stop   = q + t * q_dim + end * d_head;
-            for (; qh < stop; qh += d_head) {
-                cmol_attn_scores(scores, qh, k, d_head, seqlen, d_head, scale);
-                cmol_softmax(scores, seqlen);
-                memset(qh, 0, (size_t)d_head * sizeof(float));
-                cmol_attn_weighted_sum(qh, scores, v, d_head, seqlen, d_head);
-            }
-        }
-    }
+    cmol_run_split(&kn->cores, heads_share, &a);
 
     /* ── 6. Output projection: wo @ q → out ──────────────────────────── */
     cmol_matmul_tokens(kn, out, wo->data, q, d_model, q_dim, n, wo->dtype);
@@ -6260,7 +6461,8 @@ static size_t cmol__arena_size(const cmol_hparams_t *hp,
     size_t kv_per_session = 2u
         * (size_t)nl * (size_t)ctx * (size_t)kv * sizeof(float);
 
-    size_t scratch_per_session = cmol_scratch_floats(hp, ctx, cfg->prefill_chunk) * sizeof(float);
+    size_t scratch_per_session = cmol_scratch_floats(hp, ctx, cfg->prefill_chunk,
+                                                     cmol_max_cores(cfg)) * sizeof(float);
 
     /* Per-session token buffer for encode during generate */
     size_t tokbuf_per_session = (size_t)ctx * sizeof(int32_t);
@@ -6290,6 +6492,10 @@ static size_t model_hdr_size(void) {
     return (sizeof(struct cmol_model) + WORK_ALIGN - 1u) & ~(size_t)(WORK_ALIGN - 1u);
 }
 
+static int clamp_cores(const cmol_config_t *c, int n) {
+    return !c->parallel || n < 1 ? 1 : n > CMOL_MAX_CORES ? CMOL_MAX_CORES : n;
+}
+
 /* Read the header, fill in config defaults and compute the block size. */
 static cmol_err_t plan_load(const cmol_mmap_t *file, const cmol_config_t *cfg,
                             cmol_config_t *c, size_t *work_size) {
@@ -6306,6 +6512,9 @@ static cmol_err_t plan_load(const cmol_mmap_t *file, const cmol_config_t *cfg,
     if (c->max_sessions > CMOL_MAX_SESSIONS) c->max_sessions  = CMOL_MAX_SESSIONS;
     /* Only four at once is faster, and only with a kernel for it. */
     c->prefill_chunk = c->prefill_chunk != 1 && cmol_kernels_select().matmul4 ? 4 : 1;
+    if (c->reply_cores  <= 0) c->reply_cores = c->prompt_cores;
+    c->prompt_cores = clamp_cores(c, c->prompt_cores);
+    c->reply_cores  = clamp_cores(c, c->reply_cores);
 
     *work_size = model_hdr_size() + cmol__arena_size(&hp, c, n_tensors);
     return CMOL_OK;
@@ -6316,7 +6525,8 @@ static cmol_err_t init_sessions(cmol_model_t *m) {
     int                   ctx = m->cfg.max_ctx;
     size_t kv_floats = (size_t)hp->n_layers * (size_t)ctx
                      * (size_t)(hp->n_kv_heads * hp->d_head);
-    size_t scratch_floats = cmol_scratch_floats(hp, ctx, m->cfg.prefill_chunk);
+    size_t scratch_floats = cmol_scratch_floats(hp, ctx, m->cfg.prefill_chunk,
+                                                cmol_max_cores(&m->cfg));
     int    i;
 
     m->session_slots = (struct cmol_session *)cmol_arena_alloc_n(
@@ -6366,12 +6576,12 @@ static cmol_err_t init_model(cmol_model_t *m, uint8_t *work, size_t work_size,
 
     CMOL_LOGI(m,
         "cmol_load: arch=%s layers=%d heads=%d/%d d=%d ffn=%d "
-        "vocab=%d ctx=%d sessions=%d kernel=%s",
+        "vocab=%d ctx=%d sessions=%d kernel=%s cores=%d/%d",
         m->hparams.arch, m->hparams.n_layers,
         m->hparams.n_heads, m->hparams.n_kv_heads,
         m->hparams.d_model, m->hparams.d_ffn,
         m->hparams.vocab_size, c->max_ctx, c->max_sessions,
-        m->kernels.name);
+        m->kernels.name, c->prompt_cores, c->reply_cores);
     return CMOL_OK;
 }
 
@@ -7024,6 +7234,161 @@ cmol_err_t cmol_session_load_file(cmol_session_t *s, const char *path) {
 }
 
 #endif
+
+/* ===== src/threads.c ===== */
+#ifndef CMOL_NO_THREADS
+/*
+ * threads.c — a small thread pool
+ * Included by src/cmol.c (unity build), or compiled alone: it only uses the
+ * public API.
+ *
+ * A token takes hundreds of short jobs, so threads hand over by polling
+ * `ticket` and only sleep when nothing comes for a while.  Pieces are claimed,
+ * not assigned: a thread that the system has put aside holds up at most the
+ * piece it is working on.
+ */
+
+#include <pthread.h>
+#include <sched.h>
+#include <stdlib.h>
+
+#define PIECE_BITS 10
+#define PIECE_MASK ((1ul << PIECE_BITS) - 1ul)
+#define SPINS      20000
+
+struct cmol_threads {
+    /* Number of the job << PIECE_BITS | pieces nobody has claimed yet.  A
+     * successful claim proves that task, arg and n still belong to the job:
+     * they only change once it is finished. */
+    unsigned long   ticket;
+    cmol_task_fn_t  task;
+    void           *arg;
+    int             n;
+    int             unfinished;  /* pieces of the job */
+    int             sleepers;
+    int             stop;
+
+    pthread_mutex_t owner;       /* held by the caller of cmol_threads_run */
+    pthread_mutex_t lock;        /* for `wake` */
+    pthread_cond_t  wake;
+    int             n_threads;
+    pthread_t       threads[];
+};
+
+static void spin_pause(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause");
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
+
+/* Work on the current job until no piece is left to claim. */
+static void work(cmol_threads_t *p) {
+    unsigned long t = __atomic_load_n(&p->ticket, __ATOMIC_ACQUIRE);
+    while (t & PIECE_MASK) {
+        cmol_task_fn_t task = __atomic_load_n(&p->task, __ATOMIC_RELAXED);
+        void          *arg  = __atomic_load_n(&p->arg,  __ATOMIC_RELAXED);
+        int            n    = __atomic_load_n(&p->n,    __ATOMIC_RELAXED);
+        if (__atomic_compare_exchange_n(&p->ticket, &t, t - 1, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            task(arg, (int)(t & PIECE_MASK) - 1, n);
+            __atomic_sub_fetch(&p->unfinished, 1, __ATOMIC_RELEASE);
+            t = __atomic_load_n(&p->ticket, __ATOMIC_ACQUIRE);
+        }
+    }
+}
+
+static int nothing_to_do(cmol_threads_t *p) {
+    return !(__atomic_load_n(&p->ticket, __ATOMIC_SEQ_CST) & PIECE_MASK)
+        && !__atomic_load_n(&p->stop, __ATOMIC_SEQ_CST);
+}
+
+static void *thread_main(void *ud) {
+    cmol_threads_t *p = (cmol_threads_t *)ud;
+    int             i;
+    while (!__atomic_load_n(&p->stop, __ATOMIC_SEQ_CST)) {
+        work(p);
+        for (i = 0; i < SPINS && nothing_to_do(p); i++) spin_pause();
+        if (i < SPINS) continue;
+        /* The order matters: announce the sleep, then look once more.  The
+         * caller publishes the job, then looks for sleepers. */
+        pthread_mutex_lock(&p->lock);
+        __atomic_add_fetch(&p->sleepers, 1, __ATOMIC_SEQ_CST);
+        while (nothing_to_do(p)) pthread_cond_wait(&p->wake, &p->lock);
+        __atomic_sub_fetch(&p->sleepers, 1, __ATOMIC_SEQ_CST);
+        pthread_mutex_unlock(&p->lock);
+    }
+    return NULL;
+}
+
+static void wake_all(cmol_threads_t *p) {
+    if (__atomic_load_n(&p->sleepers, __ATOMIC_SEQ_CST) == 0) return;
+    pthread_mutex_lock(&p->lock);
+    pthread_cond_broadcast(&p->wake);
+    pthread_mutex_unlock(&p->lock);
+}
+
+void cmol_threads_run(void *pool, cmol_task_fn_t task, void *arg, int n) {
+    cmol_threads_t *p = (cmol_threads_t *)pool;
+    unsigned long   job;
+    int             i;
+
+    if (n < 2 || (unsigned long)n > PIECE_MASK || !p || p->n_threads == 0 ||
+        pthread_mutex_trylock(&p->owner) != 0) {
+        for (i = 0; i < n; i++) task(arg, i, n);
+        return;
+    }
+    __atomic_store_n(&p->task, task, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->arg,  arg,  __ATOMIC_RELAXED);
+    __atomic_store_n(&p->n,    n,    __ATOMIC_RELAXED);
+    __atomic_store_n(&p->unfinished, n, __ATOMIC_RELAXED);
+    job = (__atomic_load_n(&p->ticket, __ATOMIC_RELAXED) >> PIECE_BITS) + 1;
+    __atomic_store_n(&p->ticket, job << PIECE_BITS | (unsigned long)n, __ATOMIC_SEQ_CST);
+    wake_all(p);
+
+    work(p);
+    for (i = 0; __atomic_load_n(&p->unfinished, __ATOMIC_ACQUIRE) > 0; i++) {
+        if (i < SPINS) spin_pause();
+        else           sched_yield(); /* its thread may be waiting for our core */
+    }
+    pthread_mutex_unlock(&p->owner);
+}
+
+cmol_threads_t *cmol_threads_create(int n) {
+    cmol_threads_t *p;
+    if (n < 1 || (unsigned long)n > PIECE_MASK) return NULL;
+    p = (cmol_threads_t *)calloc(1, sizeof *p + (size_t)(n - 1) * sizeof(pthread_t));
+    if (!p) return NULL;
+    if (pthread_mutex_init(&p->owner, NULL) != 0) goto no_owner;
+    if (pthread_mutex_init(&p->lock, NULL) != 0)  goto no_lock;
+    if (pthread_cond_init(&p->wake, NULL) != 0)   goto no_wake;
+    for (; p->n_threads < n - 1; p->n_threads++) {
+        if (pthread_create(&p->threads[p->n_threads], NULL, thread_main, p) != 0) {
+            cmol_threads_free(p);
+            return NULL;
+        }
+    }
+    return p;
+
+no_wake:  pthread_mutex_destroy(&p->lock);
+no_lock:  pthread_mutex_destroy(&p->owner);
+no_owner: free(p);
+    return NULL;
+}
+
+void cmol_threads_free(cmol_threads_t *p) {
+    int i;
+    if (!p) return;
+    __atomic_store_n(&p->stop, 1, __ATOMIC_SEQ_CST);
+    wake_all(p);
+    for (i = 0; i < p->n_threads; i++) pthread_join(p->threads[i], NULL);
+    pthread_cond_destroy(&p->wake);
+    pthread_mutex_destroy(&p->lock);
+    pthread_mutex_destroy(&p->owner);
+    free(p);
+}
+#endif /* CMOL_NO_THREADS */
 
 /* ===== src/chat.c ===== */
 #ifndef CMOL_NO_CHAT

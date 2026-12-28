@@ -359,7 +359,7 @@ static void build_micro_model(void) {
     g_micro_sess.kvcache.n_tokens      = 0;
     g_micro_sess.kvcache.max_tokens    = MICRO_CTX;
 
-    size_t sc_sz = cmol_scratch_floats(&g_micro_model.hparams, MICRO_CTX, 4);
+    size_t sc_sz = cmol_scratch_floats(&g_micro_model.hparams, MICRO_CTX, 4, 1);
     g_scratch = (float *)calloc(sc_sz, sizeof(float));
     g_micro_sess.scratch      = g_scratch;
     g_micro_sess.scratch_size = sc_sz * sizeof(float);

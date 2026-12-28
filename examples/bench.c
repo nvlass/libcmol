@@ -3,11 +3,14 @@
  *
  * Usage:
  *   build/examples/bench <model.gguf> [-p tokens] [-n tokens] [-r runs] [-b 1|4]
+ *                                      [-c cores] [-C cores]
  *
  *   -p  prompt tokens to read    (default 33: the last one counts as reply)
  *   -n  reply tokens to generate (default 16)
  *   -r  timed runs               (default 3), after one untimed warm-up run
  *   -b  prompt tokens to read at once: 4 (default, if the CPU can) or 1
+ *   -c  cores to use (default 1)
+ *   -C  cores for the reply, if different: often fewer are faster
  *
  * The reply is greedy, so two builds can also be compared by their output.
  * "disk reads" counts memory pages that had to come from the file during a run.
@@ -23,6 +26,7 @@
 #include <sys/resource.h>
 #include <time.h>
 #include "cmol.h"
+#include "cmol_threads.h"
 
 #define MAX_TOKENS 1024
 
@@ -113,6 +117,7 @@ static double per_second(double s) { return s > 0.0 ? 1.0 / s : 0.0; }
 int main(int argc, char **argv) {
     int             n_prompt = 33, n_reply = 16, runs = 3, i, r = CMOL_OK;
     cmol_config_t   cfg = CMOL_DEFAULT_CONFIG;
+    cmol_threads_t *pool = NULL;
     cmol_model_t   *m;
     cmol_session_t *s;
     cmol_err_t      err;
@@ -125,11 +130,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-n")) n_reply  = v;
         else if (!strcmp(argv[i], "-r")) runs     = v;
         else if (!strcmp(argv[i], "-b")) cfg.prefill_chunk = v;
+        else if (!strcmp(argv[i], "-c")) cfg.prompt_cores  = v;
+        else if (!strcmp(argv[i], "-C")) cfg.reply_cores   = v;
         else break;
     }
     if (argc < 2 || i != argc || n_prompt < 2 || n_prompt > MAX_TOKENS ||
-        n_reply < 1 || n_reply > MAX_TOKENS || runs < 1) {
+        n_reply < 1 || n_reply > MAX_TOKENS || runs < 1 ||
+        cfg.prompt_cores < 1 || cfg.reply_cores < 0) {
         fprintf(stderr, "usage: %s <model.gguf> [-p tokens] [-n tokens] [-r runs] [-b 1|4]\n"
+                        "       [-c cores] [-C cores for the reply]\n"
                         "       tokens: up to %d, at least 2 for -p\n"
                         "       -b 1: read the prompt one token at a time\n", argv[0], MAX_TOKENS);
         return 1;
@@ -141,6 +150,13 @@ int main(int argc, char **argv) {
     cfg.log_fn       = on_log;
     printf("libcmol %s, %s\n", cmol_version(), argv[1]);
 
+    if (cfg.prompt_cores > 1 || cfg.reply_cores > 1) {
+        pool = cmol_threads_create(cfg.prompt_cores > cfg.reply_cores ? cfg.prompt_cores
+                                                                      : cfg.reply_cores);
+        if (!pool) { fprintf(stderr, "can't start threads\n"); return 1; }
+        cfg.parallel    = cmol_threads_run;
+        cfg.parallel_ud = pool;
+    }
     m = cmol_load(argv[1], &cfg, &err);
     if (!m) { fprintf(stderr, "%s\n", cmol_strerror(err)); return 1; }
     s = cmol_session_acquire(m);
@@ -174,5 +190,6 @@ int main(int argc, char **argv) {
 
     cmol_session_release(s);
     cmol_free(m);
+    cmol_threads_free(pool);
     return r == CMOL_OK ? 0 : 1;
 }

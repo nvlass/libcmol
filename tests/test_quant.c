@@ -502,7 +502,7 @@ static void test_int_kernels(void) {
                 float one[IK_ROWS], four[4 * IK_ROWS + 1];
                 int   tk;
                 four[4 * IK_ROWS] = 42.0f;
-                fns4[f](four, w, x4, IK_ROWS, k, types[t].dt);
+                fns4[f](four, IK_ROWS, w, x4, IK_ROWS, k, types[t].dt);
                 for (tk = 0; tk < 4; tk++) {
                     fns[f](one, w, x4 + tk * k, IK_ROWS, k, 1, types[t].dt);
                     for (r = 0; r < IK_ROWS; r++) {
